@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:xterm/xterm.dart';
@@ -220,6 +220,28 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
     _startSession();
   }
 
+  void _copySelection() {
+    final selection = _terminalController.selection;
+    if (selection == null) return;
+    final text = _terminal.buffer.getText(selection);
+    if (text.isNotEmpty) {
+      Clipboard.setData(ClipboardData(text: text));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Copied'), duration: Duration(seconds: 1)),
+      );
+      _terminalController.clearSelection();
+    }
+  }
+
+  void _pasteFromClipboard() {
+    Clipboard.getData('text/plain').then((data) {
+      final text = data?.text;
+      if (text != null && text.isNotEmpty) {
+        _session?.stdin.add(utf8.encode(text));
+      }
+    });
+  }
+
   /// Send a command to the running PTY session (called from TerminalTab).
   void runCommand(String cmd) {
     if (_session == null || !_isRunning) return;
@@ -253,6 +275,9 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
       case 'Down':   _sendRaw([0x1b, 0x5b, 0x42]);
       case 'Right':  _sendRaw([0x1b, 0x5b, 0x43]);
       case 'Left':   _sendRaw([0x1b, 0x5b, 0x44]);
+      default:
+        // Single printable character (e.g. '`', '|')
+        if (key.length == 1) _session?.stdin.add(utf8.encode(key));
     }
   }
 
@@ -320,14 +345,50 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
           : Column(
               children: [
                 Expanded(
-                  child: TerminalView(
-                    _terminal,
-                    controller: _terminalController,
-                    theme: isDark ? TerminalThemes.defaultTheme : _lightTerminalTheme,
-                    textStyle: const TerminalStyle(fontSize: 13),
-                    padding: const EdgeInsets.all(4),
+                  child: Stack(
+                    children: [
+                      TerminalView(
+                        _terminal,
+                        controller: _terminalController,
+                        theme: isDark ? TerminalThemes.defaultTheme : _lightTerminalTheme,
+                        textStyle: const TerminalStyle(fontSize: 13),
+                        padding: const EdgeInsets.all(4),
+                      ),
+                      // Copy/paste overlay: appears when text is selected in the terminal.
+                      ListenableBuilder(
+                        listenable: _terminalController,
+                        builder: (context, _) {
+                          final hasSelection = _terminalController.selection != null;
+                          if (!hasSelection) return const SizedBox.shrink();
+                          return Positioned(
+                            top: 6,
+                            right: 6,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                _OverlayButton(
+                                  icon: Icons.copy,
+                                  label: 'Copy',
+                                  color: AppTheme.primaryBlue,
+                                  onTap: _copySelection,
+                                ),
+                                const SizedBox(width: 4),
+                                _OverlayButton(
+                                  icon: Icons.close,
+                                  label: 'Deselect',
+                                  color: Colors.grey,
+                                  onTap: _terminalController.clearSelection,
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                   ),
                 ),
+                // Paste button row — always visible, quick access without needing selection
+                _PasteBar(onPaste: _pasteFromClipboard, isDark: isDark),
                 if (_suggestions.isNotEmpty)
                   _SuggestionBar(
                     suggestions: _suggestions,
@@ -337,6 +398,74 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
                 SpecialKeysBar(onKey: _sendKey),
               ],
             ),
+    );
+  }
+}
+
+// Small overlay button used for copy/deselect on the terminal
+class _OverlayButton extends StatelessWidget {
+  const _OverlayButton({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.88),
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13, color: Colors.white),
+            const SizedBox(width: 4),
+            Text(label, style: const TextStyle(fontSize: 12, color: Colors.white, fontWeight: FontWeight.w600)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// Thin persistent paste bar at the bottom of the terminal
+class _PasteBar extends StatelessWidget {
+  const _PasteBar({required this.onPaste, required this.isDark});
+
+  final VoidCallback onPaste;
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = isDark ? const Color(0xFF1a1e2e) : const Color(0xFFeceff4);
+    final fg = isDark ? const Color(0xFFa0a8c0) : const Color(0xFF4a5070);
+    return Container(
+      height: 28,
+      color: bg,
+      alignment: Alignment.centerRight,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: GestureDetector(
+        onTap: onPaste,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.content_paste, size: 13, color: fg),
+            const SizedBox(width: 4),
+            Text('Paste', style: TextStyle(fontSize: 11, color: fg, fontWeight: FontWeight.w500)),
+          ],
+        ),
+      ),
     );
   }
 }

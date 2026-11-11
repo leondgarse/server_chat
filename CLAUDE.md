@@ -21,7 +21,8 @@ server_chat/              # Flutter app root (main codebase)
 │   │   ├── file_edit_tab.dart       # Remote file editor
 │   │   └── interactive_shell_page.dart  # Full-screen xterm PTY pushed for interactive commands
 │   ├── services/
-│   │   └── ssh_service.dart         # dartssh2 wrapper: exec, shell, SFTP, keepalive, port-forward
+│   │   ├── ssh_service.dart         # dartssh2 wrapper: exec, shell, SFTP, keepalive, port-forward, persistent shell
+│   │   └── foreground_keepalive.dart # flutter_foreground_task wrapper for background SSH
 │   ├── utils/
 │   │   └── theme.dart               # Light/dark TermiConnect theme (Space Grotesk, #0d33f2)
 │   └── widgets/
@@ -95,29 +96,53 @@ All three content tabs share `AppState.currentPath`:
 - `_PaneData` has `left`, `top`, `width`, `height` for spatial layout
 - `_PaneLayoutOverview` widget: scaled `Stack` of tappable rectangles showing exact pane positions
   - Minimum rendered pane height: `max(proportional, maxBottom*22/minPaneRows)` so numbers always fit
-- `TmuxSessionPage._startSession()`: pane zoom via `executeCommandFast('tmux select-pane -t X && tmux resize-pane -Z -t X')` after 800ms delay
-- `dispose()`: fire-and-forget unzoom — checks `#{window_zoomed_flag}` first to avoid toggle-back race
+- **Window-only entry**: pane-entering mode was removed. The page constructor takes `initialPaneIdToFocus` (a one-shot `select-pane` after attach) instead of the old `initialPaneId` (which pinned the page to that pane). Tapping a pane in the overview navigates to its window and focuses the pane once; from then on tmux's own focus is authoritative.
+- **Session-tree expansion persistence**: `_TmuxTabState._expandedSessions` is a `Set<String>` of session names whose tree tiles are expanded. Survives tab switches (`AutomaticKeepAliveClientMixin`) and app restarts (SharedPreferences key `tmux_expanded_sessions`). `_SessionTreeTile` accepts `initiallyExpanded` + `onExpandedChanged` callback so child state stays in sync with parent.
+- AppBar title is just `widget.sessionName` — no breadcrumb. The old `_breadcrumbItem`/`_breadcrumbSeparator`/`_showWindowSelector`/`_showPaneSelector`/`_switchToWindow`/`_switchToPane` helpers were removed when pane-entering mode was deleted.
+- **Manual zoom strategy** (`_isZoomed`, `_toggleZoom`, `_refreshZoomState`): pane zoom is NOT applied automatically on entry/exit. Users tap a fullscreen icon in the AppBar to toggle `tmux resize-pane -Z` on the currently-focused pane. This avoids the dispose-vs-`_startSession` SSH races that historically caused alternation between zoomed/unzoomed across re-entries.
+- `_resolveActivePaneId()`: always queries tmux fresh via `display-message -p -t '$winTarget' '#{pane_id}'` so the zoom button targets the user's CURRENT focus, not the pane that was active when the page first loaded. No `widget.initialPaneId` fallback (it's gone).
+- `_loadWindowPaneData()` always overwrites `_activePaneId` from tmux's active pane (not `??=`), so focus changes inside tmux are picked up.
+- `_startSession()`: after 600ms delay, optionally runs `tmux select-pane -t initialPaneIdToFocus` (one-shot, only if specified) then `_refreshZoomState()`. NO automatic zoom command.
+- `dispose()`: closes session ONLY — no tmux work, no fire-and-forget unzoom (which used to race with the next page's startup).
 - Landscape fullscreen: `SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky)`, AppBar hidden
-- Pinch-to-zoom: raw `Listener` with `_pointers` map (bypasses gesture arena)
+- Pinch-to-zoom (font sizing): raw `Listener` with `_pointers` map (bypasses gesture arena)
 - `_sendKey` / `_sendModified`: xterm modifier table — code = 1 + Shift(1) + Alt(2) + Ctrl(4)
 - Auto-load trigger in `build()`: fires `_loadSessions()` when `state.isConnected && _sessions.isEmpty && !_loading && _error == null`
-- **Scroll**: ALL scroll (both pane mode and window mode) goes through `_tmuxScroll()` via SSH copy-mode commands. xterm `ScrollController.jumpTo()` does NOT work for tmux because tmux always uses the alt-screen buffer — xterm replaces the normal Scrollable with `InfiniteScrollView` in alt-buffer mode, making pixel-based scroll a no-op.
-- `_tmuxScroll(lines)`: `lines > 0` = scroll-up (see older content). Enters copy-mode if not already in it. On scroll-down, checks `#{scroll_position}` and auto-exits copy-mode at 0. Sends `tmux send-keys -X scroll-up/down` via `executeCommandFast`.
-- `_exitCopyMode()`: sends `q` via `_session.stdin` (the attached PTY client) — tmux receives it directly, NOT via `executeCommandFast`.
+- **Scroll**: scrolling goes through `_tmuxScroll()` via SSH copy-mode commands. xterm `ScrollController.jumpTo()` does NOT work for tmux because tmux always uses the alt-screen buffer — xterm replaces the normal Scrollable with `InfiniteScrollView` in alt-buffer mode, making pixel-based scroll a no-op.
+- `_tmuxScroll(lines)`: `lines > 0` = scroll-up (see older content). Enters copy-mode if not already in it. On scroll-down, checks `#{scroll_position}` and auto-exits copy-mode at 0. Sends `tmux send-keys -X scroll-up/down`. `_scrollTargetPaneId` is set on touch-down via `_paneIdAtPixel(pos, size)` so single-finger drag scrolls the pane under the finger, not just the active one.
+- `_exitCopyMode()`: sends `q` via `_session.stdin` (the attached PTY client) — tmux receives it directly, NOT via `executeCommandPersistent`.
 - `_sendKeyWithCopyMode`: in copy-mode, Up/Down continue scrolling; any other key exits copy-mode first; Escape exits without forwarding.
-- Pane selector (`_showPaneSelector`) and window selector (`_showWindowSelector`): use `executeCommandFast` for `tmux select-pane/window` — stdin goes to the shell inside the pane, not tmux control.
-- **Breadcrumb** in AppBar title shows pane nav only when `widget.initialPaneId != null` (authoritative pane-mode flag), NOT based on `_windows.any(w.zoomed)`.
+- **Copy-text sheet** (`_showCaptureSheet` + `_CaptureSheet` widget): long-press the terminal OR tap the AppBar copy icon to capture pane content via `tmux capture-pane -p -J -S -2000 -t target`. Renders inside a `DraggableScrollableSheet` with native Android `SelectableText` (selection handles + system COPY menu). Auto-refreshes every 1500ms via `Timer.periodic`, auto-scrolls to bottom unless the user has scrolled away (within 50px = follow). Has pause/play, jump-to-bottom, copy-all, close buttons.
+- Capture sheet target: always `${session}:${windowIndex}` (or `${session}` if no window index) — let `capture-pane` pick that window's active pane. This follows tmux's own focus changes (mouse, prefix+arrow) without us tracking them.
+- Attach command always includes `select-window -t ${session}:${windowIndex}` when known, so the attached client lands on the correct window.
 - PREFIX key in `SpecialKeysBar`: one-shot (tap sends immediately), NOT a sticky modifier. Long-press opens editor dialog. Stored in SharedPreferences key `tmux_prefix`.
+
+### Persistent Shell (`SSHService.executeCommandPersistent`)
+- Long-lived `bash` channel reused across many short commands. Avoids SSH channel open/close overhead — measurably faster for tmux polling (`_loadWindowPaneData`, capture-pane refresh at 1.5s, `_resolveActivePaneId`, `_refreshZoomState`, `_toggleZoom`).
+- Each command is wrapped: `{ <user cmd>\n} 2>/dev/null; printf '\001E<id>\001'`. The `\x01E<seq>\x01` end-marker is rare in normal output and includes a per-command id so a stale tail can't be mistaken for the current marker.
+- Commands serialised via `_persistentLock` future-chain (one shell, one stdout — no concurrency).
+- 30s `pending.future.timeout` per command. On timeout or channel error, `_resetPersistent()` tears down the shell and the next call lazily reopens a fresh one.
+- Falls back to `executeCommandFast` automatically on any failure for THAT call. Cleanup wired into `disconnect()` and `_handleUnexpectedDisconnect()`.
+
+### Foreground Service (`lib/services/foreground_keepalive.dart`)
+- Wraps `flutter_foreground_task` to elevate the app's process priority while connected — without it, Android can kill the process when backgrounded under memory pressure or aggressive battery savers, causing silent disconnects mid-interaction.
+- `ForegroundKeepalive.init()`: idempotent, called from `main()` before `runApp` so `initCommunicationPort` runs early. `MaterialApp` is wrapped in `WithForegroundTask`.
+- `ForegroundKeepalive.start({host, username})`: requests `POST_NOTIFICATIONS` permission on Android 13+, then starts a foreground service with a low-priority persistent notification "Connected to user@host". Idempotent — calls `updateService` if already running.
+- `ForegroundKeepalive.stop()`: stops the service; safe if it was never started.
+- Wired into `AppState.connect` (start), `AppState.disconnect` (stop), and `AppState._scheduleReconnect` (stop after `_maxReconnectAttempts` give up).
+- `_NoopTaskHandler`: the service does no actual work — it exists purely to keep the process alive. Required `@pragma('vm:entry-point')` top-level entrypoint.
+- AndroidManifest declares `FOREGROUND_SERVICE_DATA_SYNC` permission (closest semantic match for "keep an SSH session alive") and `<service android:foregroundServiceType="dataSync">`.
 
 ### Special Keys Bar (shared widget)
 `lib/widgets/special_keys_bar.dart` — used by `PtyTab`, `TmuxSessionPage`, and `InteractiveShellPage`.
 - `onKey` callback receives bare key names or modifier-prefixed strings (`'C-a'`, `'CS-Up'`)
-- **Portrait**: Row 1 = PREFIX (optional) · CTRL · SHIFT · ALT · ESC · TAB · HOME · END · DEL; Row 2 = ← ↑ ↓ → · RET
-- **Landscape**: single row with all buttons
+- **Portrait**: Row 1 = PREFIX (optional) · CTRL · SHIFT · ALT · ESC · TAB · HOME · END · DEL; Row 2 = ← ↑ ↓ → · `` ` `` · `|` · RET (RET is `Expanded` to fill remaining space; backtick + pipe are fixed-width 36px `_FixedKeyBtn`s)
+- **Landscape**: single row with all buttons (including backtick and pipe)
 - Modifier keys (CTRL/SHIFT/ALT): sticky toggles — when active, hidden capture TextField takes focus so next soft-keyboard character is sent with the modifier applied
 - PREFIX button: one-shot (sends `onKey(prefix)` immediately on tap); long-press opens edit dialog. No `_prefixArmed` state — it is NOT a combining modifier.
 - Arrow buttons (`_ArrowBtn`): `StatefulWidget` with `Timer.periodic(80ms)` on long-press for continuous repeat
 - Fully theme-adaptive: `isDark` check in each button widget; dark = `grey.shade800/900`, light = `grey.shade200/300`
+- For single printable chars (backtick, pipe), receivers' `_sendKey` default case forwards `utf8.encode(key)` to `session.stdin`
 
 ### Local Port Tunnels
 - Stored as `tunnels: "localPort:localhost:remotePort\n..."` in `ssh_config.json` and profiles
@@ -134,6 +159,7 @@ All three content tabs share `AppState.currentPath`:
 - `startRawSession(command)` — `bash -l -s` + PATH-fix subshell + stdin write + EOF (for Claude)
 - `executeCommand(cmd)` — `bash -l -i -c` with stdout/stderr separation; filters bash startup warnings
 - `executeCommandFast(cmd)` — `bash -c` (no login/interactive); faster, for tmux control and home dir detection
+- `executeCommandPersistent(cmd)` — long-lived bash channel, marker-delimited, serialised. See "Persistent Shell" section. Used by tmux hot paths.
 - `cancelCommand()` — closes `_activeCommand` session (Shell stop button)
 
 ### Connect Tab
@@ -147,6 +173,11 @@ All three content tabs share `AppState.currentPath`:
 - Auto-starts when `state.isConnected && !_isRunning && !_exited` in `build()` via `addPostFrameCallback`
 - `runCommand(String cmd)` — public method (called via GlobalKey or directly) to send a command to the running session
 - **Command suggestions**: `_trackInput(data)` intercepts `_terminal.onOutput` to maintain `_inputBuffer` (handles printable chars, backspace, Enter/Ctrl-C/Escape). After 300ms debounce, `_fetchSuggestions(prefix)` runs `grep -F '<prefix>' ~/.bash_history` via `executeCommandFast` (separate SSH channel, not the PTY). Results shown in `_SuggestionBar` — a 36px horizontal chip row between the terminal and `SpecialKeysBar`. Tapping a chip calls `_applySuggestion`: sends backspaces to clear the current input, then types the full command.
+- **Copy/paste**: `_copySelection()` reads `_terminalController.selection` (xterm `BufferRange`), calls `_terminal.buffer.getText(selection)`, copies to system clipboard, clears selection. A `ListenableBuilder` on `_terminalController` shows a floating Copy/Deselect overlay whenever the user has long-pressed a word in the terminal. `_pasteFromClipboard()` reads `Clipboard.getData('text/plain')` and writes to `_session.stdin`. A `_PasteBar` (always-visible) sits above the suggestion bar.
+
+### Files Tab (`file_edit_tab.dart`)
+- SFTP-based open/save of remote files; path field auto-syncs with `AppState.currentPath` when no file is open
+- **Download path resolution**: checks `/storage/emulated/0/Download` first (Android public Downloads, visible to other apps); falls back to `getDownloadsDirectory()` then `getApplicationDocumentsDirectory()`. The platform-default path returns the app-private sandbox on Android which is invisible to file managers, so the public path is preferred.
 
 ### Interactive Shell Page (`interactive_shell_page.dart`)
 - Full-screen xterm PTY pushed onto the navigator stack from Shell tab when an interactive command is detected

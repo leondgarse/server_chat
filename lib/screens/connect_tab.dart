@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/app_state.dart';
+import '../utils/theme.dart';
 import '../widgets/theme_switch_button.dart';
 
 class ConnectTab extends StatefulWidget {
@@ -24,6 +25,9 @@ class _ConnectTabState extends State<ConnectTab> {
 
   // Saved named profiles  { name: {host,port,user,pass,key} }
   Map<String, Map<String, String>> _profiles = {};
+  /// Name of the profile currently loaded into the form — the bottom Delete
+  /// button acts on this one, and its card is highlighted in the list.
+  String? _selectedProfile;
 
   @override
   void initState() {
@@ -126,6 +130,7 @@ class _ConnectTabState extends State<ConnectTab> {
     final p = _profiles[name];
     if (p == null) return;
     setState(() {
+      _selectedProfile = name;
       _hostController.text = p['host'] ?? '';
       _portController.text = p['port'] ?? '22';
       _userController.text = p['user'] ?? '';
@@ -171,6 +176,7 @@ class _ConnectTabState extends State<ConnectTab> {
         'tunnels': _tunnelsString,
       };
     });
+    _selectedProfile = name;
     await _saveProfilesToPrefs();
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -178,8 +184,118 @@ class _ConnectTabState extends State<ConnectTab> {
     }
   }
 
+  /// Deterministic avatar colour derived from the profile name, so each
+  /// contact keeps a stable colour across restarts.
+  static const _avatarColors = [
+    Color(0xFF0d33f2), Color(0xFF00897B), Color(0xFF6A1B9A),
+    Color(0xFFD84315), Color(0xFF00838F), Color(0xFFAD1457),
+    Color(0xFF2E7D32), Color(0xFF4527A0),
+  ];
+
+  static Color _avatarColor(String name) {
+    if (name.isEmpty) return _avatarColors.first;
+    var hash = 0;
+    for (final unit in name.codeUnits) {
+      hash = (hash * 31 + unit) & 0x7fffffff;
+    }
+    return _avatarColors[hash % _avatarColors.length];
+  }
+
+  /// First letter of the profile name, used as the avatar glyph.
+  static String _avatarLetter(String name) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return '?';
+    return trimmed.characters.first.toUpperCase();
+  }
+
+  /// Contact-list style row: avatar + name/details, a Connect action where the
+  /// delete button used to be, and delete tucked into the overflow menu.
+  Widget _buildProfileTile(String name) {
+    final p = _profiles[name]!;
+    final color = _avatarColor(name);
+    final selected = _selectedProfile == name;
+    return Card(
+      elevation: 0,
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      // The selected card is what the bottom Delete button targets, so make
+      // the selection visible rather than implicit.
+      color: selected
+          ? AppTheme.primaryBlue.withValues(alpha: 0.08)
+          : null,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: selected ? AppTheme.primaryBlue : Theme.of(context).dividerColor,
+          width: selected ? 1.5 : 1,
+        ),
+      ),
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        leading: CircleAvatar(
+          radius: 22,
+          backgroundColor: color,
+          child: Text(
+            _avatarLetter(name),
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 18,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ),
+        title: Text(name,
+            style: const TextStyle(fontWeight: FontWeight.w600),
+            overflow: TextOverflow.ellipsis),
+        subtitle: Text(
+          '${p['user']}@${p['host']}:${p['port']}',
+          style: const TextStyle(fontSize: 12),
+          overflow: TextOverflow.ellipsis,
+        ),
+        // Tap still just fills the form, as before.
+        onTap: () => _loadProfile(name),
+        trailing: IconButton(
+          icon: const Icon(Icons.link, size: 22),
+          color: AppTheme.primaryBlue,
+          tooltip: 'Connect to $name',
+          onPressed: () => _connectToProfile(name),
+        ),
+      ),
+    );
+  }
+
+  /// Load a profile into the form and immediately connect with it.
+  Future<void> _connectToProfile(String name) async {
+    _loadProfile(name);
+    if (!mounted) return;
+    await _connect(context);
+  }
+
+  /// Deleting is destructive and no longer sits under the thumb, so confirm.
+  Future<void> _confirmDeleteProfile(String name) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete connection?'),
+        content: Text('"$name" will be removed from saved connections.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await _deleteProfile(name);
+  }
+
   Future<void> _deleteProfile(String name) async {
-    setState(() => _profiles.remove(name));
+    setState(() {
+      _profiles.remove(name);
+      if (_selectedProfile == name) _selectedProfile = null;
+    });
     await _saveProfilesToPrefs();
   }
 
@@ -305,28 +421,34 @@ class _ConnectTabState extends State<ConnectTab> {
             if (_profiles.isNotEmpty) ...[
               const Text('SAVED CONNECTIONS',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, letterSpacing: 1.5)),
+              const SizedBox(height: 4),
+              const Text('Tap to load into the form  •  tap the link icon to connect',
+                  style: TextStyle(fontSize: 11, color: Colors.grey)),
               const SizedBox(height: 8),
-              ..._profiles.keys.map((name) => ListTile(
-                dense: true,
-                leading: const Icon(Icons.history, size: 18),
-                title: Text(name),
-                subtitle: Text(
-                  '${_profiles[name]!['user']}@${_profiles[name]!['host']}:${_profiles[name]!['port']}',
-                  style: const TextStyle(fontSize: 12),
-                ),
-                onTap: () => _loadProfile(name),
-                trailing: IconButton(
-                  icon: const Icon(Icons.delete_outline, size: 18, color: Colors.red),
-                  onPressed: () => _deleteProfile(name),
-                ),
-              )),
+              ..._profiles.keys.map(_buildProfileTile),
               const Divider(),
               const SizedBox(height: 8),
             ],
 
             // ── Form ──────────────────────────────────────────────────────
-            const Text('SSH CONNECTION',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, letterSpacing: 1.5)),
+            // Connect for a hand-typed (unsaved) connection lives here — the
+            // saved cards each have their own link button.
+            Row(children: [
+              const Text('SSH CONNECTION',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, letterSpacing: 1.5)),
+              const Spacer(),
+              ElevatedButton.icon(
+                onPressed: state.isConnecting || state.isConnected
+                    ? null
+                    : () => _connect(context),
+                icon: state.isConnecting
+                    ? const SizedBox(
+                        width: 16, height: 16,
+                        child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
+                    : const Icon(Icons.bolt, size: 18),
+                label: Text(state.isConnecting ? 'CONNECTING…' : 'CONNECT'),
+              ),
+            ]),
             const SizedBox(height: 16),
             Row(children: [
               Expanded(
@@ -441,18 +563,26 @@ class _ConnectTabState extends State<ConnectTab> {
             const SizedBox(height: 24),
 
             // ── Buttons ───────────────────────────────────────────────────
+            // CONNECT now lives on each saved-connection card, so the primary
+            // action down here is Delete (acts on the selected profile).
             Row(children: [
               Expanded(
-                child: ElevatedButton.icon(
-                  onPressed: state.isConnecting || state.isConnected
+                child: OutlinedButton.icon(
+                  onPressed: _selectedProfile == null
                       ? null
-                      : () => _connect(context),
-                  icon: state.isConnecting
-                      ? const SizedBox(
-                          width: 18, height: 18,
-                          child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
-                      : const Icon(Icons.bolt),
-                  label: Text(state.isConnecting ? 'CONNECTING…' : 'CONNECT'),
+                      : () => _confirmDeleteProfile(_selectedProfile!),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.red,
+                    side: BorderSide(
+                      color: _selectedProfile == null
+                          ? Theme.of(context).disabledColor
+                          : Colors.red,
+                    ),
+                  ),
+                  icon: const Icon(Icons.delete_outline, size: 18),
+                  label: Text(_selectedProfile == null
+                      ? 'DELETE'
+                      : 'DELETE "${_selectedProfile!}"'),
                 ),
               ),
               const SizedBox(width: 12),

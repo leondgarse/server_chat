@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../services/ssh_service.dart';
+import '../services/foreground_keepalive.dart';
 
 class AppState extends ChangeNotifier {
   final SSHService sshService = SSHService();
@@ -86,6 +87,8 @@ class AppState extends ChangeNotifier {
   void _scheduleReconnect() {
     if (_reconnectAttempts >= _maxReconnectAttempts) {
       _reconnectAttempts = 0;
+      // Give up: tear down the foreground notification too.
+      ForegroundKeepalive.stop();
       return;
     }
     _reconnectTimer?.cancel();
@@ -168,6 +171,9 @@ class AppState extends ChangeNotifier {
         try { await WakelockPlus.enable(); } catch (_) {}
         // Ask Android to stop killing this process when backgrounded.
         requestBatteryOptimizationExemption();
+        // Start the foreground service so the OS keeps our process alive
+        // (and the SSH socket open) even when the app is backgrounded.
+        ForegroundKeepalive.start(host: host, username: username);
       }
     } catch (e) {
       _lastError = e.toString();
@@ -185,6 +191,7 @@ class AppState extends ChangeNotifier {
     // _handleUnexpectedDisconnect() becomes a no-op and onDisconnected is never called.
     sshService.disconnect();
     try { WakelockPlus.disable(); } catch (_) {}
+    ForegroundKeepalive.stop();
     notifyListeners();
   }
 

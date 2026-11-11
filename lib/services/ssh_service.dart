@@ -12,6 +12,20 @@ class SSHService {
   SSHSession? _activeCommand;
   final List<ServerSocket> _localForwardServers = [];
 
+  // ---- Persistent shell (low-latency multi-command channel) -----------------
+  // A single long-lived `bash` channel reused for many small commands. Each
+  // command is sandwiched between START/END markers so we can split outputs.
+  // Commands run sequentially (one shell, one stdout). Falls back to a fresh
+  // channel via executeCommandFast() if the persistent channel is unavailable.
+  SSHSession? _persistentShell;
+  StreamSubscription<Uint8List>? _persistentStdoutSub;
+  Future<void>? _persistentReady;
+  final List<int> _persistentBuf = [];
+  Completer<String>? _persistentPending;
+  String? _persistentEndPattern;
+  Future<void> _persistentLock = Future.value();
+  int _persistentSeq = 0;
+
   /// Called when the connection drops unexpectedly (not from a deliberate disconnect()).
   void Function()? onDisconnected;
 
@@ -78,6 +92,7 @@ class SSHService {
     _keepAliveTimer?.cancel();
     _keepAliveTimer = null;
     _client = null;
+    _resetPersistent();
     _closeLocalForwards();
     onDisconnected?.call();
   }
@@ -142,6 +157,7 @@ class SSHService {
     final c = _client;
     _client = null; // clear first so _handleUnexpectedDisconnect is a no-op
     _homeDir = null;
+    _resetPersistent();
     _closeLocalForwards();
     c?.close();
   }
@@ -214,6 +230,142 @@ class SSHService {
     return "'$escaped'";
   }
 
+  /// Lazily open a long-lived bash channel. Only called from
+  /// executeCommandPersistent so we never pay this cost if it's unused.
+  Future<void> _ensurePersistentShell() async {
+    if (_persistentShell != null) return;
+    if (_persistentReady != null) return _persistentReady;
+    _persistentReady = (() async {
+      if (!isConnected) throw Exception('Not connected to SSH server');
+      final s = await _client!.execute('bash');
+      _persistentShell = s;
+      _persistentBuf.clear();
+      _persistentStdoutSub = s.stdout.listen(
+        (chunk) {
+          _persistentBuf.addAll(chunk);
+          _tryCompletePersistent();
+        },
+        onDone: _resetPersistent,
+        onError: (_) => _resetPersistent(),
+      );
+      s.stderr.listen((_) {}); // discard interactive bash noise
+      // Fail any in-flight command if the channel closes.
+      s.done.then((_) => _resetPersistent()).catchError((_) => _resetPersistent());
+    })();
+    try {
+      await _persistentReady;
+    } catch (e) {
+      _persistentReady = null;
+      rethrow;
+    }
+  }
+
+  /// Walks the buffered bytes looking for the active END pattern. When found,
+  /// completes the pending request with the bytes BEFORE the marker (decoded).
+  void _tryCompletePersistent() {
+    final pattern = _persistentEndPattern;
+    final pending = _persistentPending;
+    if (pattern == null || pending == null) return;
+    // Search for the marker byte sequence in _persistentBuf.
+    final patternBytes = utf8.encode(pattern);
+    final n = _persistentBuf.length;
+    final m = patternBytes.length;
+    if (n < m) return;
+    outer: for (var i = 0; i <= n - m; i++) {
+      for (var j = 0; j < m; j++) {
+        if (_persistentBuf[i + j] != patternBytes[j]) continue outer;
+      }
+      // Found at index i. Output is bytes[0..i].
+      final outBytes = _persistentBuf.sublist(0, i);
+      _persistentBuf.removeRange(0, i + m);
+      _persistentPending = null;
+      _persistentEndPattern = null;
+      pending.complete(utf8.decode(outBytes, allowMalformed: true));
+      return;
+    }
+  }
+
+  void _resetPersistent() {
+    _persistentStdoutSub?.cancel();
+    _persistentStdoutSub = null;
+    final p = _persistentPending;
+    _persistentPending = null;
+    _persistentEndPattern = null;
+    _persistentBuf.clear();
+    final s = _persistentShell;
+    _persistentShell = null;
+    _persistentReady = null;
+    s?.close();
+    if (p != null && !p.isCompleted) {
+      p.completeError(Exception('Persistent shell closed'));
+    }
+  }
+
+  /// Run [command] on a long-lived shared bash channel. Returns the command's
+  /// stdout. Up to 5–10× faster than [executeCommandFast] for short commands
+  /// because it skips SSH channel open/close overhead.
+  ///
+  /// Commands are serialised — concurrent calls queue automatically. If the
+  /// persistent shell errors out, falls back to [executeCommandFast] for that
+  /// single call (and resets the persistent channel for next time).
+  Future<String> executeCommandPersistent(String command) async {
+    if (!isConnected) throw Exception('Not connected to SSH server');
+    // Serialise via the lock chain so concurrent callers FIFO their commands.
+    final completer = Completer<String>();
+    final prev = _persistentLock;
+    _persistentLock = completer.future.then((_) {}, onError: (_) {});
+    try {
+      await prev;
+    } catch (_) {}
+    try {
+      final result = await _runOnPersistent(command);
+      completer.complete(result);
+      return result;
+    } catch (e) {
+      // Fallback: the persistent shell is broken — use a fresh channel.
+      _resetPersistent();
+      try {
+        final result = await executeCommandFast(command);
+        completer.complete(result);
+        return result;
+      } catch (e2) {
+        completer.completeError(e2);
+        rethrow;
+      }
+    }
+  }
+
+  Future<String> _runOnPersistent(String command) async {
+    await _ensurePersistentShell();
+    final s = _persistentShell;
+    if (s == null) throw Exception('Persistent shell not ready');
+    final id = (++_persistentSeq).toRadixString(36);
+    // Markers: \x01 is rare in normal output (SOH control char). Pair with id
+    // so a stale tail of one command can't be mistaken for another's marker.
+    final endMarker = 'E$id';
+    final pending = Completer<String>();
+    // Discard anything still buffered from a previous command (late-arriving
+    // output after a timeout, or bytes that landed between commands). Without
+    // this, that residue is prepended to THIS command's output — e.g. a tmux
+    // scroll command's stray output showing up at the head of a capture-pane
+    // result, which reads as "content from another pane".
+    _persistentBuf.clear();
+    _persistentPending = pending;
+    _persistentEndPattern = endMarker;
+    // Wrap: run the user's command, then echo the END marker. We use a
+    // here-string-free single line to avoid escaping headaches: the command
+    // is fed verbatim, then a literal printf with the marker text follows.
+    // Using printf %b lets us embed the \001 byte directly.
+    final wrapped =
+        '{ $command\n} 2>/dev/null; printf \'\\001E$id\\001\'\n';
+    s.stdin.add(Uint8List.fromList(utf8.encode(wrapped)));
+    // Sanity timeout: a stuck command shouldn't hang the whole queue forever.
+    return pending.future.timeout(const Duration(seconds: 30), onTimeout: () {
+      _resetPersistent();
+      throw TimeoutException('Persistent shell command timed out: $command');
+    });
+  }
+
   Future<SSHSession?> startSession() async {
     if (!isConnected) throw Exception('Not connected to SSH server');
     return await _client!.execute('bash');
@@ -283,6 +435,31 @@ class SSHService {
   Future<String> readFile(String path) async {
     final resolved = resolvePath(path);
     return await executeCommand('cat "$resolved"');
+  }
+
+  /// Read a remote file as raw bytes via SFTP. Unlike [readFile] (which pipes
+  /// through `cat` and UTF-8 decodes) this preserves binary content, so it is
+  /// safe for images. Throws if the file exceeds [maxBytes].
+  Future<Uint8List> readFileBytes(String path, {int maxBytes = 20 * 1024 * 1024}) async {
+    if (!isConnected) throw Exception('Not connected to SSH server');
+    final resolved = resolvePath(path);
+    final sftp = await _client!.sftp();
+    final remote = await sftp.open(resolved, mode: SftpFileOpenMode.read);
+    try {
+      final stat = await remote.stat();
+      final size = stat.size ?? 0;
+      if (size > maxBytes) {
+        throw Exception(
+            'File is ${(size / 1024 / 1024).toStringAsFixed(1)} MB — too large to preview');
+      }
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in remote.read()) {
+        builder.add(chunk);
+      }
+      return builder.takeBytes();
+    } finally {
+      await remote.close();
+    }
   }
 
   Future<void> writeFile(String path, String content) async {
@@ -371,6 +548,128 @@ class SSHService {
   }
 
   /// List a remote directory via SFTP.
+  /// List Claude Code sessions stored on the server for [cwd].
+  ///
+  /// Transcripts live at `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl`.
+  /// The directory encoding is an internal Claude Code detail, so rather than
+  /// reproducing it we glob every project dir and match on the `cwd` field
+  /// recorded inside each transcript — that stays correct if the encoding
+  /// changes. Returns newest-first.
+  Future<List<ClaudeSessionInfo>> listClaudeSessions(String cwd) async {
+    final resolved = resolvePath(cwd);
+    // For each transcript: print mtime, size, path, and the first line that
+    // carries a cwd + a real user prompt, tab-separated. head -c bounds the
+    // work done per file so a huge transcript can't stall the listing.
+    final script = """
+shopt -s nullglob
+for f in "\$HOME"/.claude/projects/*/*.jsonl; do
+  meta=\$(head -c 200000 "\$f" | grep -m1 -F '"cwd":"CWD_PLACEHOLDER"' || true)
+  [ -z "\$meta" ] && continue
+  printf '%s\t%s\t%s\t%s\n' "\$(stat -c %Y "\$f")" "\$(stat -c %s "\$f")" "\$f" "\$meta"
+done
+"""
+        .replaceAll('CWD_PLACEHOLDER', resolved);
+    final out = await executeCommandFast(script);
+
+    final sessions = <ClaudeSessionInfo>[];
+    for (final line in out.split('\n')) {
+      if (line.trim().isEmpty) continue;
+      final parts = line.split('\t');
+      if (parts.length < 4) continue;
+      final mtime = int.tryParse(parts[0].trim()) ?? 0;
+      final size = int.tryParse(parts[1].trim()) ?? 0;
+      final path = parts[2].trim();
+      final id = path.split('/').last.replaceAll('.jsonl', '');
+      // Pull the opening prompt out of the matched JSON line for a label.
+      String preview = '';
+      try {
+        final j = jsonDecode(parts.sublist(3).join('\t')) as Map<String, dynamic>;
+        final content = j['message']?['content'];
+        if (content is String) {
+          preview = content;
+        } else if (content is List) {
+          for (final b in content) {
+            if (b is Map && b['type'] == 'text') {
+              preview = b['text'] as String? ?? '';
+              break;
+            }
+          }
+        }
+      } catch (_) {}
+      preview = preview.replaceAll(RegExp(r'\s+'), ' ').trim();
+      sessions.add(ClaudeSessionInfo(
+        id: id,
+        path: path,
+        preview: preview,
+        sizeBytes: size,
+        modified: DateTime.fromMillisecondsSinceEpoch(mtime * 1000),
+      ));
+    }
+    sessions.sort((a, b) => b.modified.compareTo(a.modified));
+    return sessions;
+  }
+
+  /// Read and parse a session transcript into displayable turns.
+  /// [maxBytes] bounds the transfer; only the tail is kept for huge files.
+  Future<List<ClaudeTranscriptEntry>> readClaudeTranscript(
+    String remotePath, {
+    int maxBytes = 4 * 1024 * 1024,
+  }) async {
+    final raw = await executeCommandFast('tail -c $maxBytes ${_shellEscape(remotePath)}');
+    final entries = <ClaudeTranscriptEntry>[];
+    for (final line in raw.split('\n')) {
+      if (line.trim().isEmpty) continue;
+      Map<String, dynamic> j;
+      try {
+        j = jsonDecode(line) as Map<String, dynamic>;
+      } catch (_) {
+        continue; // a truncated first line from tail, or a non-JSON record
+      }
+      final type = j['type'] as String?;
+      if (type != 'user' && type != 'assistant') continue;
+      final ts = DateTime.tryParse(j['timestamp'] as String? ?? '');
+      final content = j['message']?['content'];
+
+      if (content is String) {
+        final text = content.trim();
+        if (text.isNotEmpty) {
+          entries.add(ClaudeTranscriptEntry(
+              isUser: true, text: text, timestamp: ts));
+        }
+        continue;
+      }
+      if (content is! List) continue;
+
+      final buffer = StringBuffer();
+      final tools = <String>[];
+      for (final block in content) {
+        if (block is! Map) continue;
+        switch (block['type']) {
+          case 'text':
+            final t = (block['text'] as String? ?? '').trim();
+            if (t.isNotEmpty) {
+              if (buffer.isNotEmpty) buffer.write('\n\n');
+              buffer.write(t);
+            }
+          case 'tool_use':
+            final n = block['name'] as String? ?? 'tool';
+            if (!tools.contains(n)) tools.add(n);
+          // tool_result blocks are skipped — they are raw command output and
+          // would swamp the transcript view.
+        }
+      }
+      final text = buffer.toString().trim();
+      if (text.isEmpty && tools.isEmpty) continue;
+      entries.add(ClaudeTranscriptEntry(
+        isUser: type == 'user',
+        text: text,
+        tools: tools,
+        timestamp: ts,
+      ));
+    }
+    return entries;
+  }
+
   Future<List<SftpName>> sftpListDir(String remotePath) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
     final sftp = await _client!.sftp();
@@ -441,4 +740,38 @@ class SSHService {
     final dirName = remoteDirPath.split('/').last;
     await doDownload(remoteDirPath, '$localBasePath/$dirName');
   }
+}
+
+/// Metadata for one Claude Code session transcript found on the server.
+class ClaudeSessionInfo {
+  final String id;
+  final String path;
+  final String preview;
+  final int sizeBytes;
+  final DateTime modified;
+
+  ClaudeSessionInfo({
+    required this.id,
+    required this.path,
+    required this.preview,
+    required this.sizeBytes,
+    required this.modified,
+  });
+
+  String get shortId => id.length > 8 ? id.substring(0, 8) : id;
+}
+
+/// One displayable turn from a session transcript.
+class ClaudeTranscriptEntry {
+  final bool isUser;
+  final String text;
+  final List<String> tools;
+  final DateTime? timestamp;
+
+  ClaudeTranscriptEntry({
+    required this.isUser,
+    required this.text,
+    this.tools = const [],
+    this.timestamp,
+  });
 }

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:file_picker/file_picker.dart';
@@ -29,6 +30,22 @@ class _FileEditTabState extends State<FileEditTab> {
   double _uploadProgress = 0.0;
   String _lastKnownPath = '';
 
+  /// Decoded image bytes when the loaded file is an image; null for text files.
+  Uint8List? _imageBytes;
+  /// Path the current _imageBytes came from (shown in the preview header).
+  String _imagePath = '';
+
+  static const _imageExtensions = {
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp',
+  };
+
+  static bool _isImagePath(String path) {
+    final name = path.split('/').last.toLowerCase();
+    final dot = name.lastIndexOf('.');
+    if (dot < 0) return false;
+    return _imageExtensions.contains(name.substring(dot));
+  }
+
   @override
   void initState() {
     super.initState();
@@ -49,6 +66,63 @@ class _FileEditTabState extends State<FileEditTab> {
     super.dispose();
   }
 
+  /// Image preview: pinch/pan zoomable, with a header showing the file name
+  /// and a close button that returns to the text editor.
+  Widget _buildImageView() {
+    final bytes = _imageBytes!;
+    return Column(children: [
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        color: Theme.of(context).dividerColor.withValues(alpha: 0.15),
+        child: Row(children: [
+          const Icon(Icons.image_outlined, size: 16),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              _imagePath.split('/').last,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          Text(_formatBytes(bytes.length),
+              style: const TextStyle(fontSize: 11, color: Colors.grey)),
+          IconButton(
+            icon: const Icon(Icons.close, size: 18),
+            tooltip: 'Close image',
+            visualDensity: VisualDensity.compact,
+            onPressed: () => setState(() {
+              _imageBytes = null;
+              _imagePath = '';
+            }),
+          ),
+        ]),
+      ),
+      Expanded(
+        child: InteractiveViewer(
+          minScale: 0.5,
+          maxScale: 8.0,
+          child: Center(
+            child: Image.memory(
+              bytes,
+              fit: BoxFit.contain,
+              errorBuilder: (_, _, _) => const Padding(
+                padding: EdgeInsets.all(24),
+                child: Text('Could not decode this image',
+                    style: TextStyle(color: Colors.grey)),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ]);
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+  }
+
   Future<void> _loadFile() async {
     final state = Provider.of<AppState>(context, listen: false);
     if (!state.isConnected) {
@@ -62,7 +136,26 @@ class _FileEditTabState extends State<FileEditTab> {
     setState(() => _isLoading = true);
 
     try {
+      if (_isImagePath(path)) {
+        // Images must be read as raw bytes over SFTP — readFile() pipes through
+        // `cat` and UTF-8 decodes, which corrupts binary data.
+        final bytes = await state.sshService.readFileBytes(path);
+        if (!mounted) return;
+        setState(() {
+          _imageBytes = bytes;
+          _imagePath = path;
+          _contentController.text = '';
+        });
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Loaded image $path (${_formatBytes(bytes.length)})')));
+        return;
+      }
       final content = await state.sshService.readFile(path);
+      if (!mounted) return;
+      setState(() {
+        _imageBytes = null;
+        _imagePath = '';
+      });
       _contentController.text = content;
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Loaded $path')));
@@ -106,7 +199,9 @@ class _FileEditTabState extends State<FileEditTab> {
     if (!state.isConnected) return;
     if (state.currentPath == _lastKnownPath) return;
     _lastKnownPath = state.currentPath;
-    if (_contentController.text.isEmpty) {
+    // Treat an open image like an open file — don't retarget the path field
+    // out from under a preview just because another tab changed directory.
+    if (_contentController.text.isEmpty && _imageBytes == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _setPath(state.currentPath);
       });
@@ -256,12 +351,26 @@ class _FileEditTabState extends State<FileEditTab> {
     );
     if (remotePath == null || !mounted) return;
 
-    final docsDir = await getApplicationDocumentsDirectory();
     final isDir = await state.sshService.isRemoteDirectory(remotePath);
     if (!mounted) return;
 
+    // Use the public Downloads folder.
+    // On Android the public Downloads folder is /storage/emulated/0/Download.
+    // getDownloadsDirectory() returns the app-private path on Android, so we
+    // hardcode the well-known path when it exists.
+    Directory? downloadsDir;
+    const androidDownloads = '/storage/emulated/0/Download';
+    if (Directory(androidDownloads).existsSync()) {
+      downloadsDir = Directory(androidDownloads);
+    } else {
+      try {
+        downloadsDir = await getDownloadsDirectory();
+      } catch (_) {}
+      downloadsDir ??= await getApplicationDocumentsDirectory();
+    }
+
     final name = remotePath.split('/').last;
-    final localPath = '${docsDir.path.endsWith('/') ? docsDir.path.substring(0, docsDir.path.length - 1) : docsDir.path}/$name';
+    final localPath = '${downloadsDir.path.endsWith('/') ? downloadsDir.path.substring(0, downloadsDir.path.length - 1) : downloadsDir.path}/$name';
     final localExists = isDir ? Directory(localPath).existsSync() : File(localPath).existsSync();
 
     if (localExists && mounted) {
@@ -282,7 +391,7 @@ class _FileEditTabState extends State<FileEditTab> {
     setState(() => _isDownloading = true);
     try {
       if (isDir) {
-        await state.sshService.downloadDirectory(remotePath, docsDir.path, onProgress: (file) {});
+        await state.sshService.downloadDirectory(remotePath, downloadsDir.path, onProgress: (file) {});
         if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Saved to $localPath')));
       } else {
         await state.sshService.downloadFile(remotePath, localPath, onProgress: (received, total) {});
@@ -464,20 +573,23 @@ class _FileEditTabState extends State<FileEditTab> {
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(color: AppTheme.borderLight),
                 ),
-                child: TextField(
-                  controller: _contentController,
-                  maxLines: null,
-                  expands: true,
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-                  decoration: const InputDecoration(
-                    hintText: 'File content will appear here…',
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    fillColor: Colors.transparent,
-                    contentPadding: EdgeInsets.all(16),
-                  ),
-                ),
+                clipBehavior: Clip.antiAlias,
+                child: _imageBytes != null
+                    ? _buildImageView()
+                    : TextField(
+                        controller: _contentController,
+                        maxLines: null,
+                        expands: true,
+                        style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                        decoration: const InputDecoration(
+                          hintText: 'File content will appear here…',
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          fillColor: Colors.transparent,
+                          contentPadding: EdgeInsets.all(16),
+                        ),
+                      ),
               ),
             ),
           ],

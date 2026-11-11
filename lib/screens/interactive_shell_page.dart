@@ -131,6 +131,8 @@ class _InteractiveShellPageState extends State<InteractiveShellPage> {
       case 'Down':   _sendRaw([0x1b, 0x5b, 0x42]);
       case 'Right':  _sendRaw([0x1b, 0x5b, 0x43]);
       case 'Left':   _sendRaw([0x1b, 0x5b, 0x44]);
+      default:
+        if (key.length == 1) _session?.stdin.add(Uint8List.fromList(utf8.encode(key)));
     }
   }
 

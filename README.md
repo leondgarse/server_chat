@@ -23,6 +23,7 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 - Load a remote file over SSH → edit in a text field → save back
 - Path picker browses the remote filesystem via SFTP
 - Path field automatically follows the current working directory from Shell
+- **Download to public Downloads folder**: files saved to `/storage/emulated/0/Download` on Android (visible to other apps), with fallback paths for other platforms
 
 ### Claude Tab
 - Lists the [Claude Code](https://github.com/anthropics/claude-code) history sessions for the current directory (read from `~/.claude/projects/<encoded-path>/*.jsonl`, newest first) with title, age, message count and size
@@ -34,12 +35,15 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 
 ### Tmux Tab
 - Lists all tmux sessions, windows, and panes in a tree view
-- Pane layout overview: a scaled diagram showing exact pane positions — tap any pane to jump directly to it (zooms in on that pane)
-- Attach to any session/window/pane in a full-screen xterm terminal
+- Session-tree expansion state persists across tab switches and app restarts
+- Pane layout overview: a scaled diagram showing exact pane positions — tap any pane to jump to that window and focus that pane (one-shot select-pane on attach; from then on tmux's own focus is authoritative)
+- Attach to any session/window in a full-screen xterm terminal (no separate "pane mode" — every entry is window mode)
 - Mouse support (`tmux set -g mouse on` is sent on attach)
-- Pinch-to-zoom and ±1pt font buttons (7–28pt range)
+- **Manual zoom toggle** in the AppBar (fullscreen icon): toggles `tmux resize-pane -Z` on the currently-focused pane. Indicator turns blue when zoomed. State syncs from tmux on every refresh, so zoom changes made via `prefix+z` directly are reflected too
+- **Copy text from pane**: long-press the terminal (or tap the copy icon in AppBar) to open a bottom sheet showing the captured pane content (`tmux capture-pane`). Use the standard Android selection handles + COPY menu to grab any portion. The sheet auto-refreshes every 1.5s and auto-scrolls to follow new output (pause/play, jump-to-bottom, copy-all buttons available)
+- Pinch-to-zoom font sizing (7–28pt range)
 - Landscape mode: fullscreen immersive, single-row key bar
-- Special-keys bar with CTRL/SHIFT/ALT modifier stacking, arrows, ESC, TAB, HOME, END, DEL, RET
+- Special-keys bar with CTRL/SHIFT/ALT modifier stacking, arrows, ESC, TAB, HOME, END, DEL, backtick, pipe, RET
 - Configurable PREFIX key button: tap sends the prefix immediately; long-press to edit (e.g. `C-b` or `C-s`) — persisted in SharedPreferences
 - Drag or mouse-wheel to scroll: enters tmux copy-mode via SSH; exits automatically at the bottom or on any non-arrow key
 - Arrow keys Up/Down while in copy-mode continue scrolling; any other key exits copy-mode first
@@ -51,6 +55,7 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 - Save / load / delete named connection profiles (stored in SharedPreferences)
 - Auto-connects to the last-used connection on startup
 - Connection status shown as a button in the AppBar of every tab
+- **Foreground service while connected**: a persistent low-priority Android notification ("Connected to user@host") keeps the SSH process alive when the app is backgrounded — without this, Android can kill the process under memory pressure, causing silent disconnects mid-interaction
 
 ### Theme
 - Light, Dark, and System (auto) themes
@@ -71,12 +76,13 @@ Available in the **PTY** tab, **Tmux** full-screen terminal, and **Shell PTY** p
 | Row (portrait) | Keys |
 |---|---|
 | Row 1 | PREFIX (tmux only) · CTRL · SHIFT · ALT · ESC · TAB · HOME · END · DEL |
-| Row 2 | ← ↑ ↓ → · RET |
+| Row 2 | ← ↑ ↓ → · ` · \| · RET |
 
 - Modifier keys (CTRL/SHIFT/ALT) stack independently; tapping a letter or arrow while a modifier is active sends the correct xterm escape sequence and clears the modifier
 - Long-press any arrow key for continuous repeat
 - Landscape: all keys on a single row
 - PREFIX button (Tmux only): one-shot — tap to send the configured prefix key immediately; long-press to change it
+- Copy/paste support: long-press the terminal to select a word (xterm); the floating overlay shows COPY/DESELECT. Paste via the always-visible paste bar above the key row
 
 ## Project Layout
 
@@ -96,7 +102,8 @@ lib/
 │   ├── file_edit_tab.dart           # Remote file editor
 │   └── interactive_shell_page.dart  # Full-screen PTY pushed for interactive shell commands
 ├── services/
-│   └── ssh_service.dart             # dartssh2 wrapper (exec, shell, SFTP, keepalive, tunnels)
+│   ├── ssh_service.dart             # dartssh2 wrapper (exec, shell, SFTP, keepalive, tunnels, persistent shell)
+│   └── foreground_keepalive.dart    # flutter_foreground_task wrapper for background SSH
 ├── utils/
 │   └── theme.dart                   # Light/dark TermiConnect theme
 └── widgets/
@@ -117,6 +124,7 @@ lib/
 | `path_provider` | Local file paths |
 | `google_fonts` | Space Grotesk font |
 | `wakelock_plus` | Keep screen on during sessions |
+| `flutter_foreground_task` | Android foreground service to keep SSH alive when backgrounded |
 
 ## Build & Run
 
@@ -150,3 +158,4 @@ Defined in `DESIGN.md`. Summary:
 - No SSH host key verification (trusts all hosts)
 - Local port tunnel `remoteHost` is always `localhost` on the remote side (sufficient for most use cases)
 - Tmux pane copy-mode scroll: at the bottom (`[0/...]`), press `q` via the soft keyboard or ESC key to exit copy-mode manually
+- Tmux pane zoom is **manual only** — toggled via the AppBar fullscreen icon, not automatic on entry/exit. This avoids race conditions between SSH commands across page transitions

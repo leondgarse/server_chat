@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -103,6 +104,11 @@ class _TmuxTabState extends State<TmuxTab> with AutomaticKeepAliveClientMixin {
   List<_SessionData> _sessions = [];
   bool _loading = false;
   String? _error;
+  // Session names whose tree tiles are expanded. Persisted across tab switches
+  // (via AutomaticKeepAliveClientMixin) and across app restarts (SharedPreferences).
+  final Set<String> _expandedSessions = {};
+
+  static const _prefsKeyExpanded = 'tmux_expanded_sessions';
 
   @override
   bool get wantKeepAlive => true;
@@ -110,7 +116,35 @@ class _TmuxTabState extends State<TmuxTab> with AutomaticKeepAliveClientMixin {
   @override
   void initState() {
     super.initState();
+    _loadExpansionState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _loadSessions());
+  }
+
+  Future<void> _loadExpansionState() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getStringList(_prefsKeyExpanded) ?? const [];
+    if (!mounted) return;
+    setState(() {
+      _expandedSessions
+        ..clear()
+        ..addAll(saved);
+    });
+  }
+
+  Future<void> _saveExpansionState() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_prefsKeyExpanded, _expandedSessions.toList());
+  }
+
+  void _toggleSessionExpanded(String name, bool expanded) {
+    setState(() {
+      if (expanded) {
+        _expandedSessions.add(name);
+      } else {
+        _expandedSessions.remove(name);
+      }
+    });
+    _saveExpansionState();
   }
 
   Future<void> _loadSessions() async {
@@ -245,8 +279,11 @@ class _TmuxTabState extends State<TmuxTab> with AutomaticKeepAliveClientMixin {
     }
   }
 
+  /// Open a tmux session, optionally jumping to a specific window. Pane-level
+  /// entry was removed — tapping a pane in the overview now jumps to that
+  /// pane's window and select-panes it within the attached session.
   void _openSession(AppState state, _SessionData session,
-      {int? windowIndex, String? paneId}) {
+      {int? windowIndex, String? paneIdToFocus}) {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => ChangeNotifierProvider.value(
@@ -255,7 +292,7 @@ class _TmuxTabState extends State<TmuxTab> with AutomaticKeepAliveClientMixin {
             sessionName: session.name,
             state: state,
             initialWindowIndex: windowIndex,
-            initialPaneId: paneId,
+            initialPaneIdToFocus: paneIdToFocus,
           ),
         ),
         fullscreenDialog: true,
@@ -388,14 +425,18 @@ class _TmuxTabState extends State<TmuxTab> with AutomaticKeepAliveClientMixin {
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
                       itemCount: _sessions.length,
                       itemBuilder: (context, index) {
+                        final s = _sessions[index];
                         return _SessionTreeTile(
-                          session: _sessions[index],
-                          onSessionTap: () => _openSession(state, _sessions[index]),
+                          key: ValueKey('session-${s.name}'),
+                          session: s,
+                          initiallyExpanded: _expandedSessions.contains(s.name),
+                          onExpandedChanged: (e) => _toggleSessionExpanded(s.name, e),
+                          onSessionTap: () => _openSession(state, s),
                           onWindowTap: (winIndex) =>
-                              _openSession(state, _sessions[index], windowIndex: winIndex),
+                              _openSession(state, s, windowIndex: winIndex),
                           onPaneTap: (winIndex, paneId) =>
-                              _openSession(state, _sessions[index],
-                                  windowIndex: winIndex, paneId: paneId),
+                              _openSession(state, s,
+                                  windowIndex: winIndex, paneIdToFocus: paneId),
                         );
                       },
                     ),
@@ -411,12 +452,17 @@ class _TmuxTabState extends State<TmuxTab> with AutomaticKeepAliveClientMixin {
 
 class _SessionTreeTile extends StatefulWidget {
   final _SessionData session;
+  final bool initiallyExpanded;
+  final ValueChanged<bool> onExpandedChanged;
   final VoidCallback onSessionTap;
   final void Function(int windowIndex) onWindowTap;
   final void Function(int windowIndex, String paneId) onPaneTap;
 
   const _SessionTreeTile({
+    super.key,
     required this.session,
+    required this.initiallyExpanded,
+    required this.onExpandedChanged,
     required this.onSessionTap,
     required this.onWindowTap,
     required this.onPaneTap,
@@ -427,12 +473,22 @@ class _SessionTreeTile extends StatefulWidget {
 }
 
 class _SessionTreeTileState extends State<_SessionTreeTile> {
-  bool _expanded = false;
+  late bool _expanded;
 
   @override
   void initState() {
     super.initState();
-    _expanded = widget.session.attached;
+    _expanded = widget.initiallyExpanded;
+  }
+
+  @override
+  void didUpdateWidget(_SessionTreeTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Pick up parent-driven changes (e.g. on first SharedPreferences load).
+    if (oldWidget.initiallyExpanded != widget.initiallyExpanded &&
+        _expanded != widget.initiallyExpanded) {
+      _expanded = widget.initiallyExpanded;
+    }
   }
 
   @override
@@ -509,7 +565,10 @@ class _SessionTreeTileState extends State<_SessionTreeTile> {
                       size: 20,
                       color: AppTheme.textSecondary,
                     ),
-                    onPressed: () => setState(() => _expanded = !_expanded),
+                    onPressed: () {
+                      setState(() => _expanded = !_expanded);
+                      widget.onExpandedChanged(_expanded);
+                    },
                     visualDensity: VisualDensity.compact,
                     padding: EdgeInsets.zero,
                   ),
@@ -752,14 +811,18 @@ class TmuxSessionPage extends StatefulWidget {
   final String sessionName;
   final AppState state;
   final int? initialWindowIndex;
-  final String? initialPaneId;
+  /// Optional pane to focus inside the attached session right after attach.
+  /// Unlike the old "pane mode", this only does one select-pane and then the
+  /// page behaves as a window-mode page. The user can change focus afterwards
+  /// via tmux's own input — we don't pin to this pane.
+  final String? initialPaneIdToFocus;
 
   const TmuxSessionPage({
     super.key,
     required this.sessionName,
     required this.state,
     this.initialWindowIndex,
-    this.initialPaneId,
+    this.initialPaneIdToFocus,
   });
 
   @override
@@ -790,12 +853,15 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
   bool _dragActive = false; // true once drag threshold crossed (survives rebuilds)
   String? _scrollTargetPaneId; // pane under the finger when drag started
   final GlobalKey _terminalKey = GlobalKey(); // for hit-testing pane at touch pos
+  Timer? _longPressTimer; // long-press → enter copy mode
+  // Manual pane zoom state — read from tmux on entry/refresh, toggled by AppBar btn.
+  bool _isZoomed = false;
 
   @override
   void initState() {
     super.initState();
     _activeWindowIndex = widget.initialWindowIndex ?? 0;
-    _activePaneId = widget.initialPaneId;
+    _activePaneId = widget.initialPaneIdToFocus;
     _terminal = Terminal(maxLines: 10000);
     _terminalController = TerminalController();
     _terminal.onOutput = (data) => _session?.stdin.add(Uint8List.fromList(utf8.encode(data)));
@@ -821,7 +887,7 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
 
   Future<void> _loadWindowPaneData() async {
     try {
-      final out = await widget.state.sshService.executeCommand(
+      final out = await widget.state.sshService.executeCommandPersistent(
         'tmux list-panes -t ${widget.sessionName} -a -F '
         '"#{window_index}|||#{window_name}|||#{window_active}|||#{pane_index}|||#{pane_id}|||#{pane_active}|||#{pane_width}|||#{pane_height}|||#{pane_left}|||#{pane_top}|||#{pane_current_command}|||#{window_zoomed_flag}"'
         ' 2>/dev/null',
@@ -858,20 +924,12 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
         final activeWin = windows.firstWhere((w) => w.active, orElse: () => windows.isNotEmpty ? windows.first : _WindowData(index: 0, name: '', active: false, zoomed: false, panes: []));
         _activeWindowIndex = activeWin.index;
         final activePaneInWin = activeWin.panes.firstWhere((p) => p.active, orElse: () => activeWin.panes.isNotEmpty ? activeWin.panes.first : _PaneData(index: 0, id: '', active: false, width: 80, height: 24, left: 0, top: 0));
-        _activePaneId ??= activePaneInWin.id.isNotEmpty ? activePaneInWin.id : null;
+        // Always sync to tmux's currently-active pane (don't pin to first load),
+        // otherwise the zoom button targets whatever pane was active when the
+        // page first opened — not the user's current focus.
+        if (activePaneInWin.id.isNotEmpty) _activePaneId = activePaneInWin.id;
+        _isZoomed = activeWin.zoomed;
       });
-
-      // If we're NOT in pane-zoom mode and there's a zoomed window, unzoom it
-      if (widget.initialPaneId == null) {
-        final zoomedWindows = windows.where((w) => w.zoomed).toList();
-        if (zoomedWindows.isNotEmpty) {
-          for (final w in zoomedWindows) {
-            widget.state.sshService.executeCommand(
-              'tmux resize-pane -Z -t ${widget.sessionName}:${w.index} 2>/dev/null || true',
-            ).catchError((_) => '');
-          }
-        }
-      }
     } catch (_) {}
   }
 
@@ -948,7 +1006,7 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
     if (lines < 0) {
       // Scroll-down: after scrolling, check if we've hit the bottom (offset=0).
       // If so, exit copy-mode automatically.
-      widget.state.sshService.executeCommandFast(
+      widget.state.sshService.executeCommandPersistent(
         "tmux copy-mode -t '$target'; $scrollKeys; "
         "tmux display-message -p -t '$target' '#{scroll_position}'",
       ).then((out) {
@@ -956,7 +1014,7 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
         if (offset == 0 && mounted) _exitCopyMode();
       }).catchError((e) { debugPrint('[tmux-scroll] error: $e'); });
     } else {
-      widget.state.sshService.executeCommandFast(
+      widget.state.sshService.executeCommandPersistent(
         "tmux copy-mode -t '$target'; $scrollKeys",
       ).catchError((e) { debugPrint('[tmux-scroll] error: $e'); return ''; });
     }
@@ -969,23 +1027,120 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
     _session?.stdin.add(utf8.encode('q'));
   }
 
-  void _switchToWindow(int windowIndex) {
-    widget.state.sshService.executeCommandFast(
-      'tmux select-window -t ${widget.sessionName}:$windowIndex',
-    ).catchError((_) => '');
-    setState(() {
-      _activeWindowIndex = windowIndex;
-      _activePaneId = null;
-    });
-    Future.delayed(const Duration(milliseconds: 300), _loadWindowPaneData);
+  /// Capture the visible pane + scrollback as text, show it in a bottom sheet
+  /// with native Android text selection. The user selects with handles and
+  /// uses the system COPY menu — far more reliable than tmux copy-mode on mobile.
+  /// Auto-scrolls to bottom on open and refreshes every 1.5s while open.
+  Future<void> _showCaptureSheet() async {
+    if (!widget.state.sshService.isConnected) return;
+
+    Future<String> capture() async {
+      try {
+        // Refresh window/pane data first so _activeWindowIndex tracks any
+        // window switch the user made inside tmux while the sheet is open.
+        await _loadWindowPaneData();
+        // Resolve the pane explicitly. A window target is NOT reliable here:
+        // tmux resolves it against its own notion of the window's current pane,
+        // which can lag the focus our attached client sees, so we'd capture a
+        // neighbouring pane (typically the first/top one) instead.
+        final target = await _resolveActivePaneId();
+        if (target == null || target.isEmpty) return '';
+        // -p print to stdout, -S -2000 start 2000 lines back, -J join wrapped lines
+        final raw = await widget.state.sshService.executeCommandPersistent(
+          "tmux capture-pane -p -J -S -2000 -t '$target' 2>/dev/null",
+        );
+        // Strip leading/trailing blank lines but preserve internal blanks.
+        final lines = raw.split('\n');
+        int first = 0;
+        while (first < lines.length && lines[first].trim().isEmpty) {
+          first++;
+        }
+        int last = lines.length - 1;
+        while (last >= first && lines[last].trim().isEmpty) {
+          last--;
+        }
+        return (first > last) ? '' : lines.sublist(first, last + 1).join('\n');
+      } catch (_) {
+        return '';
+      }
+    }
+
+    final initial = await capture();
+    if (!mounted) return;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: isDark ? AppTheme.surfaceDark : AppTheme.surfaceLight,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) {
+        // Auto-refresh state encapsulated inside the sheet.
+        return _CaptureSheet(
+          initial: initial,
+          onRefresh: capture,
+          isDark: isDark,
+        );
+      },
+    );
   }
 
-  void _switchToPane(String paneId) {
-    widget.state.sshService.executeCommandFast(
-      'tmux select-pane -t $paneId && tmux resize-pane -Z -t $paneId',
-    ).catchError((_) => '');
-    setState(() => _activePaneId = paneId);
-    Future.delayed(const Duration(milliseconds: 400), _loadWindowPaneData);
+  /// Resolve the currently-focused pane id by querying tmux directly.
+  /// Always prefers tmux's live "active pane" of the current window — the
+  /// user can change focus inside tmux at any time and we want zoom/copy
+  /// operations to follow whatever they're looking at.
+  Future<String?> _resolveActivePaneId() async {
+    if (!widget.state.sshService.isConnected) return _activePaneId;
+    // Use the live window index (kept current by _loadWindowPaneData), NOT the
+    // frozen one we were constructed with — the user can switch windows inside
+    // tmux and copy/zoom must follow them.
+    final winTarget = '${widget.sessionName}:$_activeWindowIndex';
+    try {
+      final out = await widget.state.sshService.executeCommandPersistent(
+        "tmux display-message -p -t '$winTarget' '#{pane_id}' 2>/dev/null",
+      );
+      final id = out.trim();
+      if (id.isNotEmpty) return id;
+    } catch (_) {}
+    return _activePaneId;
+  }
+
+  /// Read the active pane's zoom flag from tmux and update _isZoomed.
+  Future<void> _refreshZoomState() async {
+    final target = await _resolveActivePaneId();
+    if (target == null || target.isEmpty) return;
+    try {
+      final result = await widget.state.sshService.executeCommandPersistent(
+        'tmux display-message -p "#{window_zoomed_flag}" -t $target 2>/dev/null',
+      );
+      final zoomed = result.trim() == '1';
+      if (mounted && zoomed != _isZoomed) {
+        setState(() => _isZoomed = zoomed);
+      }
+    } catch (_) {}
+  }
+
+  /// Toggle pane zoom on whichever pane currently has focus in tmux.
+  Future<void> _toggleZoom() async {
+    final target = await _resolveActivePaneId();
+    if (target == null || target.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No active pane'), duration: Duration(seconds: 1)),
+        );
+      }
+      return;
+    }
+    try {
+      await widget.state.sshService.executeCommandPersistent(
+        'tmux resize-pane -Z -t $target 2>/dev/null',
+      );
+      if (mounted) setState(() => _isZoomed = !_isZoomed);
+      await Future.delayed(const Duration(milliseconds: 150));
+      await _refreshZoomState();
+    } catch (_) {}
   }
 
   Future<void> _startSession() async {
@@ -1007,7 +1162,11 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
         if (mounted) setState(() => _exited = true);
       });
 
-      // Build attach command, optionally jumping to a window/pane
+      // Build attach command. Always include select-window when we know the
+      // target window — pane IDs are session-global but tmux's per-client
+      // active-window pointer doesn't follow a select-pane from a separate
+      // exec channel. So the attached client must land on the right window
+      // up front; the later executeCommandFast does the pane focus + zoom.
       final attachCmd = StringBuffer(
         'tmux set -g mouse on 2>/dev/null; tmux attach -t ${widget.sessionName}',
       );
@@ -1017,28 +1176,20 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
       attachCmd.write('\n');
       session.stdin.add(utf8.encode(attachCmd.toString()));
 
-      Future.delayed(const Duration(milliseconds: 800), () async {
+      // After attach settles, optionally focus a pane (when the user tapped
+      // a specific pane in the overview). After this one-shot select-pane,
+      // tmux's own focus is authoritative — we don't pin to it.
+      Future.delayed(const Duration(milliseconds: 600), () async {
         if (!mounted) return;
         try {
-          if (widget.initialPaneId != null) {
-            // Zoom the requested pane. Select it first, then zoom.
-            // Use executeCommandFast — no login shell overhead.
-            await widget.state.sshService.executeCommandFast(
-              'tmux select-pane -t ${widget.initialPaneId} && '
-              'tmux resize-pane -Z -t ${widget.initialPaneId}',
-            );
-          } else {
-            // Connecting to a session/window: unzoom any currently zoomed pane.
-            final target = widget.initialWindowIndex != null
-                ? '${widget.sessionName}:${widget.initialWindowIndex}'
-                : widget.sessionName;
-            await widget.state.sshService.executeCommandFast(
-              '[ "\$(tmux display-message -p \'#{window_zoomed_flag}\' -t $target 2>/dev/null)" = "1" ] && '
-              'tmux resize-pane -Z -t $target || true',
+          if (widget.initialPaneIdToFocus != null) {
+            await widget.state.sshService.executeCommandPersistent(
+              'tmux select-pane -t ${widget.initialPaneIdToFocus!} 2>/dev/null; true',
             );
           }
+          // Read current zoom state for the AppBar toggle indicator.
+          await _refreshZoomState();
         } catch (_) {}
-        // Load pane data AFTER zoom/unzoom so _windows reflects the correct state.
         if (mounted) _loadWindowPaneData();
       });
     } catch (e) {
@@ -1088,6 +1239,9 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
       case 'Down':   _sendRaw([0x1b, 0x5b, 0x42]);
       case 'Right':  _sendRaw([0x1b, 0x5b, 0x43]);
       case 'Left':   _sendRaw([0x1b, 0x5b, 0x44]);
+      default:
+        // Single printable character (e.g. '`', '|')
+        if (key.length == 1) _session?.stdin.add(Uint8List.fromList(utf8.encode(key)));
     }
   }
 
@@ -1116,178 +1270,16 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
 
   @override
   void dispose() {
-    // If we zoomed a pane, unzoom it unconditionally on leave.
-    // Use 'resize-pane -Z' only if currently zoomed (check flag first) to avoid
-    // toggling back to zoomed state on a race with re-entry.
-    if (widget.initialPaneId != null && widget.state.sshService.isConnected) {
-      final svc = widget.state.sshService;
-      final sessionName = widget.sessionName;
-      svc.executeCommandFast(
-        '[ "\$(tmux display-message -p \'#{window_zoomed_flag}\' -t $sessionName 2>/dev/null)" = "1" ] && '
-        'tmux resize-pane -Z -t $sessionName || true',
-      ).catchError((_) => '');
-    }
+    // No tmux work in dispose. Zoom state is managed manually via the AppBar
+    // toggle button and persists across page transitions (since it's tmux
+    // server-side state). This avoids dispose-vs-startSession SSH races.
+    _longPressTimer?.cancel();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _session?.close();
     _terminalController.dispose();
     super.dispose();
   }
 
-  // ---- Breadcrumb helpers -------------------------------------------------
-
-  Widget _breadcrumbItem(String label, {IconData? icon, bool isSelected = false, VoidCallback? onTap}) {
-    final cs = Theme.of(context).colorScheme;
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-        decoration: isSelected
-            ? BoxDecoration(
-                color: cs.onSurface.withValues(alpha: 0.07),
-                borderRadius: BorderRadius.circular(4),
-              )
-            : null,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (icon != null) ...[
-              Icon(icon, size: 12, color: cs.onSurface.withValues(alpha: 0.6)),
-              const SizedBox(width: 4),
-            ],
-            Text(
-              label.isEmpty ? '…' : label,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: isSelected ? FontWeight.w700 : FontWeight.w400,
-                color: cs.onSurface.withValues(alpha: isSelected ? 0.9 : 0.55),
-              ),
-            ),
-            if (onTap != null) ...[
-              const SizedBox(width: 2),
-              Icon(Icons.arrow_drop_down, size: 14, color: cs.onSurface.withValues(alpha: 0.4)),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _breadcrumbSeparator() {
-    final cs = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2),
-      child: Text('/', style: TextStyle(fontSize: 11, color: cs.onSurface.withValues(alpha: 0.2))),
-    );
-  }
-
-  void _showWindowSelector() {
-    if (_windows.isEmpty) return;
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      isDismissible: true,
-      enableDrag: true,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-      builder: (ctx) {
-        final cs = Theme.of(ctx).colorScheme;
-        return SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.6),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Row(children: [
-                    Icon(Icons.tab, color: cs.primary),
-                    const SizedBox(width: 8),
-                    Text('Select Window', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: cs.onSurface)),
-                  ]),
-                ),
-                Divider(height: 1, color: cs.outline),
-                Flexible(
-                  child: ListView.builder(
-                    shrinkWrap: true,
-                    itemCount: _windows.length,
-                    itemBuilder: (_, i) {
-                      final win = _windows[i];
-                      final isActive = win.index == _activeWindowIndex;
-                      return ListTile(
-                        leading: Icon(Icons.tab, color: isActive ? cs.primary : cs.onSurface.withValues(alpha: 0.6)),
-                        title: Text('${win.index}: ${win.name}',
-                            style: TextStyle(color: isActive ? cs.primary : cs.onSurface, fontWeight: isActive ? FontWeight.bold : FontWeight.normal)),
-                        subtitle: Text('${win.panes.length} pane${win.panes.length != 1 ? 's' : ''}',
-                            style: TextStyle(color: cs.onSurface.withValues(alpha: 0.38))),
-                        trailing: isActive ? Icon(Icons.check, color: cs.primary) : null,
-                        onTap: () { Navigator.pop(ctx); _switchToWindow(win.index); },
-                      );
-                    },
-                  ),
-                ),
-                const SizedBox(height: 8),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  void _showPaneSelector() {
-    final win = _windows.firstWhere((w) => w.index == _activeWindowIndex, orElse: () => _windows.isNotEmpty ? _windows.first : _WindowData(index: 0, name: '', active: false, zoomed: false, panes: []));
-    if (win.panes.isEmpty) return;
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      isDismissible: true,
-      enableDrag: true,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-      builder: (ctx) {
-        final cs = Theme.of(ctx).colorScheme;
-        return SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Row(children: [
-                    Icon(Icons.terminal, color: cs.primary),
-                    const SizedBox(width: 8),
-                    Text('Select Pane', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: cs.onSurface)),
-                  ]),
-                ),
-                Divider(height: 1, color: cs.outline),
-                Flexible(
-                  child: ListView.builder(
-                    shrinkWrap: true,
-                    itemCount: win.panes.length,
-                    itemBuilder: (_, i) {
-                      final pane = win.panes[i];
-                      final isActive = pane.id == _activePaneId || (_activePaneId == null && pane.active);
-                      final cmd = pane.currentCommand ?? '';
-                      return ListTile(
-                        leading: Icon(Icons.crop_square, size: 18, color: isActive ? Colors.green : cs.onSurface.withValues(alpha: 0.6)),
-                        title: Text(
-                          cmd.isNotEmpty ? '${pane.index}: $cmd' : 'Pane ${pane.index}',
-                          style: TextStyle(color: isActive ? Colors.green : cs.onSurface, fontWeight: isActive ? FontWeight.bold : FontWeight.normal),
-                        ),
-                        subtitle: Text('${pane.width}×${pane.height}', style: TextStyle(color: cs.onSurface.withValues(alpha: 0.38))),
-                        trailing: isActive ? const Icon(Icons.check, color: Colors.green) : null,
-                        onTap: () { Navigator.pop(ctx); _switchToPane(pane.id); },
-                      );
-                    },
-                  ),
-                ),
-                const SizedBox(height: 8),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
 
   // ---- Build --------------------------------------------------------------
 
@@ -1299,18 +1291,6 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     } else {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    }
-
-    final activeWin = _windows.isNotEmpty
-        ? _windows.firstWhere((w) => w.index == _activeWindowIndex, orElse: () => _windows.first)
-        : null;
-    _PaneData? activePane;
-    if (activeWin != null) {
-      final panes = activeWin.panes;
-      activePane = panes.firstWhere(
-        (p) => p.id == _activePaneId || (_activePaneId == null && p.active),
-        orElse: () => panes.isNotEmpty ? panes.first : _PaneData(index: 0, id: '', active: false, width: 80, height: 24, left: 0, top: 0),
-      );
     }
 
     // Pixels of drag per tmux scroll line. Smaller = faster scrolling.
@@ -1334,16 +1314,26 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
         _pointers[e.pointer] = e.localPosition;
         _dragActive = false;
         if (_pointers.length == 1) {
-          if (widget.initialPaneId == null) {
-            final rb = _terminalKey.currentContext?.findRenderObject() as RenderBox?;
-            if (rb != null) {
-              _scrollTargetPaneId = _paneIdAtPixel(e.localPosition, rb.size);
-            }
+          // Identify the pane under the touch so single-finger drag scrolls
+          // that specific pane (not the whole-window active one).
+          final rb = _terminalKey.currentContext?.findRenderObject() as RenderBox?;
+          if (rb != null) {
+            _scrollTargetPaneId = _paneIdAtPixel(e.localPosition, rb.size);
           }
           _dragAccum = 0;
+          // Long-press opens the "capture pane & select text" sheet — uses
+          // tmux capture-pane to grab the visible region + scrollback, then
+          // shows a SelectableText for native Android selection.
+          _longPressTimer?.cancel();
+          _longPressTimer = Timer(const Duration(milliseconds: 600), () {
+            if (_pointers.length == 1 && !_dragActive && mounted) {
+              _showCaptureSheet();
+            }
+          });
         } else if (_pointers.length == 2) {
           _dragAccum = 0;
           _dragActive = false;
+          // Two-finger always = pinch-to-zoom (in all modes)
           final pts = _pointers.values.toList();
           _initialPinchDistance = (pts[0] - pts[1]).distance;
           _fontSizeAtPinchStart = _fontSize;
@@ -1362,16 +1352,19 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
           final dy = e.localPosition.dy - prev.dy;
           _dragAccum += dy;
           if (!_dragActive && _dragAccum.abs() < dragThreshold) return;
+          _longPressTimer?.cancel();
+          _longPressTimer = null;
           _dragActive = true;
           final lines = (_dragAccum / pixelsPerLine).truncate();
           if (lines != 0) {
             _dragAccum -= lines * pixelsPerLine;
-            // dy>0 = finger dragged down = scroll toward older content (up in buffer)
             _tmuxScroll(lines);
           }
         }
       },
       onPointerUp: (e) {
+        _longPressTimer?.cancel();
+        _longPressTimer = null;
         _pointers.remove(e.pointer);
         if (_pointers.isEmpty) {
           _dragAccum = 0;
@@ -1380,6 +1373,8 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
         }
       },
       onPointerCancel: (e) {
+        _longPressTimer?.cancel();
+        _longPressTimer = null;
         _pointers.remove(e.pointer);
         if (_pointers.isEmpty) {
           _dragAccum = 0;
@@ -1393,10 +1388,12 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
           child: TerminalView(
             _terminal,
             controller: _terminalController,
-
             theme: isDark ? TerminalThemes.defaultTheme : _lightTerminalTheme,
             padding: EdgeInsets.zero,
             textStyle: TerminalStyle(fontSize: _fontSize),
+            // In copy mode: suppress soft keyboard but keep terminal input handling
+            // so the Listener-based drag scroll continues to work.
+            hardwareKeyboardOnly: _inCopyMode,
           ),
         ),
     );
@@ -1405,45 +1402,21 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
       appBar: isLandscape
           ? null
           : AppBar(
-              title: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(widget.sessionName, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-                    if (widget.initialPaneId != null && activeWin != null) ...[
-                      _breadcrumbSeparator(),
-                      _breadcrumbItem(
-                        '${activeWin.index}: ${activeWin.name}',
-                        icon: Icons.tab_outlined,
-                        isSelected: false,
-                        onTap: _windows.length > 1 ? _showWindowSelector : null,
-                      ),
-                      if (activePane != null && activeWin.panes.length > 1) ...[
-                        _breadcrumbSeparator(),
-                        _breadcrumbItem(
-                          activePane.currentCommand?.isNotEmpty == true
-                              ? '${activePane.index}: ${activePane.currentCommand}'
-                              : 'Pane ${activePane.index}',
-                          icon: Icons.terminal,
-                          isSelected: false,
-                          onTap: _showPaneSelector,
-                        ),
-                      ],
-                    ],
-                  ],
-                ),
-              ),
+              title: Text(widget.sessionName, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
               actions: [
                 IconButton(
-                  icon: const Icon(Icons.remove),
-                  tooltip: 'Zoom out',
-                  onPressed: () => setState(() => _fontSize = (_fontSize - 1).clamp(7, 28)),
+                  icon: Icon(
+                    _isZoomed ? Icons.fullscreen_exit : Icons.fullscreen,
+                    size: 22,
+                    color: _isZoomed ? AppTheme.primaryBlue : null,
+                  ),
+                  onPressed: _toggleZoom,
+                  tooltip: _isZoomed ? 'Unzoom pane' : 'Zoom active pane',
                 ),
                 IconButton(
-                  icon: const Icon(Icons.add),
-                  tooltip: 'Zoom in',
-                  onPressed: () => setState(() => _fontSize = (_fontSize + 1).clamp(7, 28)),
+                  icon: const Icon(Icons.content_copy, size: 20),
+                  onPressed: _showCaptureSheet,
+                  tooltip: 'Copy text from pane',
                 ),
                 const ConnectionButton(),
               ],
@@ -1454,8 +1427,8 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
             child: Stack(
               children: [
                 terminalWidget,
-                // Copy-mode badge (window/multi-pane mode only) — tap to exit
-                if (_inCopyMode && widget.initialPaneId == null)
+                // Scroll-mode badge — tap to exit scrollback (return to live view)
+                if (_inCopyMode)
                   Positioned(
                     top: 8,
                     right: 8,
@@ -1511,3 +1484,162 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
   }
 }
 
+/// Bottom sheet showing live-updating tmux pane content with native text selection.
+/// Auto-scrolls to bottom on open and refreshes every 1.5s. Stops auto-scroll
+/// once the user has scrolled away from the bottom (to not fight their reading).
+class _CaptureSheet extends StatefulWidget {
+  final String initial;
+  final Future<String> Function() onRefresh;
+  final bool isDark;
+  const _CaptureSheet({
+    required this.initial,
+    required this.onRefresh,
+    required this.isDark,
+  });
+  @override
+  State<_CaptureSheet> createState() => _CaptureSheetState();
+}
+
+class _CaptureSheetState extends State<_CaptureSheet> {
+  late String _text;
+  Timer? _refreshTimer;
+  final ScrollController _innerScrollCtl = ScrollController();
+  bool _autoScroll = true;
+  bool _liveUpdate = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _text = widget.initial;
+    _innerScrollCtl.addListener(_onScroll);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    _startTimer();
+  }
+
+  void _startTimer() {
+    _refreshTimer?.cancel();
+    _refreshTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) async {
+      if (!mounted || !_liveUpdate) return;
+      final fresh = await widget.onRefresh();
+      if (!mounted) return;
+      if (fresh != _text) {
+        setState(() => _text = fresh);
+        if (_autoScroll) {
+          WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+        }
+      }
+    });
+  }
+
+  void _onScroll() {
+    if (!_innerScrollCtl.hasClients) return;
+    final pos = _innerScrollCtl.position;
+    // Within 50px of bottom = "at bottom"; further away = user scrolled up.
+    final atBottom = (pos.maxScrollExtent - pos.pixels) < 50;
+    if (atBottom != _autoScroll) {
+      setState(() => _autoScroll = atBottom);
+    }
+  }
+
+  void _scrollToBottom() {
+    if (!_innerScrollCtl.hasClients) return;
+    _innerScrollCtl.jumpTo(_innerScrollCtl.position.maxScrollExtent);
+  }
+
+  @override
+  void dispose() {
+    _refreshTimer?.cancel();
+    _innerScrollCtl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return DraggableScrollableSheet(
+      initialChildSize: 0.7,
+      minChildSize: 0.3,
+      maxChildSize: 0.95,
+      expand: false,
+      builder: (ctx, sheetScrollCtl) => Column(
+        children: [
+          Container(
+            margin: const EdgeInsets.symmetric(vertical: 8),
+            width: 36, height: 4,
+            decoration: BoxDecoration(
+              color: Colors.grey.withValues(alpha: 0.4),
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            child: Row(
+              children: [
+                const Text(
+                  'Select text to copy',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(width: 8),
+                if (_liveUpdate)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.green.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Text('LIVE',
+                        style: TextStyle(fontSize: 9, color: Colors.green, fontWeight: FontWeight.w700)),
+                  ),
+                const Spacer(),
+                IconButton(
+                  icon: Icon(_liveUpdate ? Icons.pause : Icons.play_arrow, size: 18),
+                  tooltip: _liveUpdate ? 'Pause auto-refresh' : 'Resume auto-refresh',
+                  onPressed: () => setState(() => _liveUpdate = !_liveUpdate),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.vertical_align_bottom, size: 18),
+                  tooltip: 'Jump to bottom',
+                  onPressed: () {
+                    _scrollToBottom();
+                    setState(() => _autoScroll = true);
+                  },
+                ),
+                IconButton(
+                  icon: const Icon(Icons.copy_all, size: 18),
+                  tooltip: 'Copy all',
+                  onPressed: _text.isEmpty ? null : () {
+                    Clipboard.setData(ClipboardData(text: _text));
+                    Navigator.pop(context);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Copied all'), duration: Duration(seconds: 1)),
+                    );
+                  },
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: () => Navigator.pop(context),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: _text.isEmpty
+                ? const Center(child: Text('Pane is empty', style: TextStyle(color: Colors.grey)))
+                : SingleChildScrollView(
+                    controller: _innerScrollCtl,
+                    padding: const EdgeInsets.all(12),
+                    child: SelectableText(
+                      _text,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 12,
+                        color: widget.isDark ? AppTheme.textPrimaryDark : AppTheme.textPrimaryLight,
+                      ),
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
