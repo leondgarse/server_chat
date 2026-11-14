@@ -12,12 +12,12 @@ server_chat/              # Flutter app root (main codebase)
 │   │   ├── app_state.dart          # ChangeNotifier: SSH state, theme mode, currentPath, auto-reconnect
 │   │   └── chat_message.dart
 │   ├── screens/
-│   │   ├── home_screen.dart         # Bottom nav: Shell / Files / PTY / Claude / Tmux + auto-connect
+│   │   ├── home_screen.dart         # Bottom nav: Shell / Files / PTY / Agent / Tmux + auto-connect
 │   │   ├── connect_tab.dart         # SSH form + saved profiles + local port tunnels
 │   │   ├── terminal_tab.dart        # Chat-style shell commands
 │   │   ├── pty_tab.dart             # Persistent PTY shell tab (xterm, AutomaticKeepAlive)
 │   │   ├── tmux_tab.dart            # Tmux session tree + pane overview + xterm attach
-│   │   ├── claude_tab.dart          # Claude history sessions → Remote Control (tmux)
+│   │   ├── claude_tab.dart          # Agent (Claude / Antigravity) history sessions → Remote Control (tmux)
 │   │   ├── file_edit_tab.dart       # Remote file editor
 │   │   └── interactive_shell_page.dart  # Full-screen xterm PTY pushed for interactive commands
 │   ├── services/
@@ -63,7 +63,7 @@ server_chat/              # Flutter app root (main codebase)
 - Index 0: Shell (TerminalTab)
 - Index 1: Files (FileEditTab)
 - Index 2: PTY (PtyTab) — persistent xterm shell, starts on connect via `addPostFrameCallback`
-- Index 3: Claude (ClaudeTab)
+- Index 3: Agent (ClaudeTab)
 - Index 4: Tmux (TmuxTab)
 - ConnectTab is NOT in the nav — accessed via ConnectionButton in every AppBar
 - `_tryAutoConnect()` in `initState` reads `ssh_config.json` and connects automatically, including restoring local port tunnels
@@ -81,15 +81,19 @@ All three content tabs share `AppState.currentPath`:
 - `ServerChatApp` uses `context.watch<AppState>().themeMode` so `MaterialApp.themeMode` rebuilds instantly
 - `ThemeSwitchButton` widget in every AppBar cycles: Light → Dark → System → Light
 
-### Claude Tab
-- Lists history sessions from `~/.claude/projects/<enc>/*.jsonl`, where `<enc>` = path with every non-alphanumeric char → `-` (tries `pwd -P` first, then the literal path)
-- `_listScript()` is pure bash + grep (no python/jq): per file emits `@@S\tid\tmtime\tsize\tuserLines` then tagged fragments `@@T` customTitle, `@@A` aiTitle, `@@Y` summary, `@@L` lastPrompt, `@@U` first user content. Title priority: custom → ai → summary → first user prompt → last prompt
-- Start RC: `tmux new-session -d -s crc-<id8> -c <path> "bash -l -i -c '<cmd> --resume <id> [--dangerously-skip-permissions] --remote-control; …; read _'"` via `executeCommandFast`. The trailing `read` keeps the pane open after claude exits so errors stay visible; "exited" is detected when the pane's foreground command is a bare shell
-- New session: tmux name `crc-new-<base36 ms>`, `--remote-control '<name>'`
-- Running RC sessions are found via `tmux list-panes -a` filtered by the `crc-` prefix; ones not matching a listed history entry go in an "Active Remote Control" section
-- `_PeekDialog`: polls `tmux capture-pane -p -J -S -300` every 2s, extracts the `https://claude.ai/code/…` URL if printed; "Attach" pushes `TmuxSessionPage` (needed to answer first-run trust / enable-RC prompts)
-- Stop: `C-c` ×2 then `tmux kill-session`
-- SharedPreferences: `claude_cmd` (alias/function/path), `claude_rc_skip_perms`
+### Agent Tab (`claude_tab.dart`)
+- Lists history sessions from `~/.claude/projects/<enc>/*.jsonl` (where `<enc>` = path with every non-alphanumeric char → `-`) AND Antigravity CLI (`agy`) sessions from `~/.gemini/antigravity-cli/` (`conversation_summaries.db`, `history.jsonl`, and live `/proc/<pid>/cwd` via `presence/<cid>.lock`) matching the directory
+- **Symlinked `$HOME` handling (CRITICAL)**: On servers where `/home/<user>` is a symlink to `/mnt/data/<user>`, `$HOME` / `conversation_summaries.db` / `history.jsonl` often store `/home/<user>/...` while `pwd -P`, `/proc/<pid>/cwd`, `tmux`, and `~/.claude/projects/<enc>` use `/mnt/data/<user>/...`. Always resolve and compare both the literal path (`$P`) and canonical realpath (`pwd -P` / `os.path.realpath`) on both query and stored paths.
+- `_listScript(path, limit)` emits `@@N\tprovider\ttotal`, `@@R\tid\tpid\tpaneHint\tstatus\tprovider\tancestorPids` (live processes), `@@S\tid\tmtime\tsize\tuserLines\tprovider` (`claude` or `agy`) then tagged fragments `@@T` customTitle, `@@A` aiTitle, `@@Y` summary, `@@L` lastPrompt, `@@U` first user content. Title priority: custom → ai → summary → first user prompt → last prompt
+- **Collapsed list**: initial load fetches `_collapsedFetch` (8) per provider and shows the newest `_collapsedCount` (5) per section (plus any with a live/RC process). "Show all (N)" sets `_showAll` and reloads with `_expandedFetch` (100); reset when the path changes
+- **Live detection**: Claude writes `~/.claude/sessions/<pid>.json` (`sessionId`, `cwd`, `procStart`, `status`, `tmux: "sess:@win.%pane"`). The script keeps entries whose `procStart` equals `/proc/<pid>/stat` starttime (guards pid reuse) and whose cwd matches `$P`/`$R`. agy live = presence lock pids. Pane = recorded `%N` if it exists in `tmux list-panes -a`, else the first ancestor pid that is a `#{pane_pid}`
+- Long-press / sheet on a card whose Claude is live in a tmux pane (not one of our RC windows) → `_sendRc`: `tmux send-keys -t %N -l /rc` + Enter (confirm first if `status == busy`), then peek that pane. Live outside tmux → can only start a second copy (warned). Live ones without a card appear under "Running here"
+- When any `agy` sessions exist in the directory, an `Antigravity (N)` section appears below the Claude sessions with an `AGY` badge on each card
+- Start RC: a window named `<crc|arc>-<id8>` in the shared tmux session `agent-rc` (`_rcSession`; `new-session` if absent else `new-window -d -P -F '#{window_id}'`, automatic-rename/allow-rename off). Targets afterwards use the window id `@N`; stop = `C-c` ×2 + `kill-window`. Legacy standalone `crc-*`/`arc-*` sessions are still recognised (target = session, stop = `kill-session`). Pane command: `"bash -l -i -c 'export PATH=\$HOME/.local/bin:\$PATH; <cmd> <--resume|--conversation> <id> [--dangerously-skip-permissions] --remote-control; …; read _'"` via `executeCommandFast`. The trailing `read` keeps the pane open after exit so errors stay visible; "exited" is detected when the pane's foreground command is a bare shell
+- New session: window name `<crc|arc>-new-<base36 ms>` in `agent-rc`, supports choosing Claude (`--remote-control '<name>'`) or Antigravity (`agy --remote-control`)
+- Running RC windows are found via `tmux list-panes -a` (`agent-rc` windows with `crc-`/`arc-` names, or legacy sessions with those prefixes); ones not matching a listed history entry go in an "Active Remote Control" section
+- `_PeekDialog`: polls `tmux capture-pane -p -J -S -300` every 2s, extracts the `https://claude.ai/code/…` (or antigravity) URL if printed; "Attach" pushes `TmuxSessionPage` (needed to answer first-run trust / enable-RC prompts)
+- SharedPreferences: `claude_cmd` (alias/function/path), `agy_cmd` (alias/function/path), `claude_rc_skip_perms`
 
 ### Tmux Tab
 - One-shot query: `tmux list-panes -a -F "...#{pane_left}|||#{pane_top}"` — 14 fields per line including `#{window_zoomed_flag}`
@@ -110,6 +114,7 @@ All three content tabs share `AppState.currentPath`:
 - Auto-load trigger in `build()`: fires `_loadSessions()` when `state.isConnected && _sessions.isEmpty && !_loading && _error == null`
 - **Scroll**: scrolling goes through `_tmuxScroll()` via SSH copy-mode commands. xterm `ScrollController.jumpTo()` does NOT work for tmux because tmux always uses the alt-screen buffer — xterm replaces the normal Scrollable with `InfiniteScrollView` in alt-buffer mode, making pixel-based scroll a no-op.
 - `_tmuxScroll(lines)`: `lines > 0` = scroll-up (see older content). Enters copy-mode if not already in it. On scroll-down, checks `#{scroll_position}` and auto-exits copy-mode at 0. Sends `tmux send-keys -X scroll-up/down`. `_scrollTargetPaneId` is set on touch-down via `_paneIdAtPixel(pos, size)` so single-finger drag scrolls the pane under the finger, not just the active one.
+- **Full-screen apps with mouse reporting (Claude Code)**: they draw on the alt screen and keep their own scrollback, so tmux copy-mode only shows what was printed before they started. `_tmuxScroll` first checks `#{pane_in_mode} #{alternate_on} #{mouse_sgr_flag}` in the same persistent-shell round trip; if not in copy-mode + alt screen + SGR mouse, it sends SGR wheel events (`send-keys -l` of `ESC[<64|65;x;yM` at the pane centre) instead, prints `APP w h`, and caches the pane (`_appScrollTarget`, valid 1.5s since last use) so the rest of the gesture sends one wheel event per 3 lines with no detection. Otherwise prints `COPY <scroll_position>` and copy-mode is used as before (`_inCopyMode` is set from that reply). The long-press capture sheet is unchanged
 - `_exitCopyMode()`: sends `q` via `_session.stdin` (the attached PTY client) — tmux receives it directly, NOT via `executeCommandPersistent`.
 - `_sendKeyWithCopyMode`: in copy-mode, Up/Down continue scrolling; any other key exits copy-mode first; Escape exits without forwarding.
 - **Copy-text sheet** (`_showCaptureSheet` + `_CaptureSheet` widget): long-press the terminal OR tap the AppBar copy icon to capture pane content via `tmux capture-pane -p -J -S -2000 -t target`. Renders inside a `DraggableScrollableSheet` with native Android `SelectableText` (selection handles + system COPY menu). Auto-refreshes every 1500ms via `Timer.periodic`, auto-scrolls to bottom unless the user has scrolled away (within 50px = follow). Has pause/play, jump-to-bottom, copy-all, close buttons.
@@ -136,13 +141,13 @@ All three content tabs share `AppState.currentPath`:
 ### Special Keys Bar (shared widget)
 `lib/widgets/special_keys_bar.dart` — used by `PtyTab`, `TmuxSessionPage`, and `InteractiveShellPage`.
 - `onKey` callback receives bare key names or modifier-prefixed strings (`'C-a'`, `'CS-Up'`)
-- **Portrait**: Row 1 = PREFIX (optional) · CTRL · SHIFT · ALT · ESC · TAB · HOME · END · DEL; Row 2 = ← ↑ ↓ → · `` ` `` · `|` · RET (RET is `Expanded` to fill remaining space; backtick + pipe are fixed-width 36px `_FixedKeyBtn`s)
-- **Landscape**: single row with all buttons (including backtick and pipe)
+- **Portrait**: Row 1 = PREFIX (optional) · CTRL · SHIFT · ALT · ESC · TAB · HOME · END · DEL; Row 2 = ← ↑ ↓ → · `` ` `` · `|` · `-` · RET (RET is `Expanded` to fill remaining space; backtick, pipe + dash are fixed-width 36px `_FixedKeyBtn`s)
+- **Landscape**: single row with all buttons (including backtick, pipe and dash)
 - Modifier keys (CTRL/SHIFT/ALT): sticky toggles — when active, hidden capture TextField takes focus so next soft-keyboard character is sent with the modifier applied
 - PREFIX button: one-shot (sends `onKey(prefix)` immediately on tap); long-press opens edit dialog. No `_prefixArmed` state — it is NOT a combining modifier.
 - Arrow buttons (`_ArrowBtn`): `StatefulWidget` with `Timer.periodic(80ms)` on long-press for continuous repeat
 - Fully theme-adaptive: `isDark` check in each button widget; dark = `grey.shade800/900`, light = `grey.shade200/300`
-- For single printable chars (backtick, pipe), receivers' `_sendKey` default case forwards `utf8.encode(key)` to `session.stdin`
+- For single printable chars (backtick, pipe, dash), receivers' `_sendKey` default case forwards `utf8.encode(key)` to `session.stdin`
 
 ### Local Port Tunnels
 - Stored as `tunnels: "localPort:localhost:remotePort\n..."` in `ssh_config.json` and profiles
@@ -156,7 +161,19 @@ All three content tabs share `AppState.currentPath`:
 - `SSHService.connect(jump: SSHJumpHost(...))`: `_openViaJump()` authenticates to the bastion (`_jumpClient`), then `forwardLocal(targetHost, targetPort)` → the returned `SSHForwardChannel` (implements `SSHSocket`) is the transport for the real `SSHClient`. All tabs, SFTP and tunnels then act on the inner server
 - `_jumpClient` is closed on `disconnect()`, `_handleUnexpectedDisconnect()` and connect failure; a dropped bastion closes the channel, which fires the inner client's `done`
 - Config keys (ssh_config.json + profiles, all strings): `jump` (`'1'`/`'0'`), `jumpHost`, `jumpPort`, `jumpUser` (empty → target user), `jumpPass`, `jumpKey` (both empty → reuse target's pass/key)
+- Hop order is phone → jump host → target, so the target fields hold the INNER server (address as seen from the bastion). Filling them the other way round makes the phone dial the private IP directly. `_looksReversed` (jump host private/`.local`, target public) shows a warning with a **Swap** button; `_swapJump()` exchanges host/port/user/pass/key (filling an empty jump user/credentials from the target first)
+- Timeouts: TCP 15s (`_tcpTimeout`, also for the bastion's `forwardLocal`), login 25s (`_authTimeout`) so bad settings error instead of hanging on CONNECTING
 - `AppState.connectFromConfig(map)` is the single entry point used by ConnectTab, `_tryAutoConnect()` and auto-reconnect; `AppState.jumpLabel` shows "via user@bastion" in the Connect banner
+
+### Switching servers while connected
+- `SSHService.connect()` calls `disconnect()` first if a client/jump client exists (old client, persistent shell and tunnel ports would otherwise leak, and tunnels couldn't rebind). `AppState.connect()` also disconnects first; `disconnect()` doesn't fire `onDisconnected`, so no auto-reconnect to the old server
+- The `client.done` handler only calls `_handleUnexpectedDisconnect()` if that client is still `_client` (a replaced client's late `done` used to wipe the new connection)
+- `AppState.connectionId` bumps on every successful connect (incl. auto-reconnect); `SSHService.serverKey` = `user@host:port[ via jump]`. Tabs compare them because a switch never shows a "disconnected" frame:
+  - PTY: `_sessionConnId` mismatch → `_reconnect()` (fresh terminal + shell); the shell's `done` is ignored unless it's still `_session`
+  - Tmux: `_listConnId` mismatch → clear + `_loadSessions()`
+  - Agent: `_seenConnId` mismatch → clear sessions/RC/live and reload
+  - Files: different `serverKey` → close the open file/image (Save would otherwise write it to the same path on the new server); same server (plain reconnect) keeps it
+  - Shell: appends a `── now connected to <server> ──` marker
 
 ### SSH Service (`ssh_service.dart`)
 - Keepalive: protocol-level (`keepAliveInterval: 20s`) only. Secondary `Timer.periodic(30s)` checks `isConnected` locally — does NOT open SSH channels (avoids channel slot exhaustion).
@@ -171,7 +188,11 @@ All three content tabs share `AppState.currentPath`:
 
 ### Connect Tab
 - Profiles stored in SharedPreferences key `ssh_profiles` as JSON map
-- Last-used connection stored in `getApplicationDocumentsDirectory()/ssh_config.json`
+- Last-used connection and profiles stored in `getApplicationDocumentsDirectory()/ssh_config.json` AND mirrored to `/storage/emulated/0/Download/server_chat_servers.json` (Android) / `~/.config/server_chat/server_chat_servers.json` (Linux) so server profiles survive app uninstall/reinstall
+- `AndroidManifest.xml` sets `android:hasFragileUserData="true"` and `android:allowBackup="true"` so Android prompts to keep app data when uninstalling
+- AppBar: title is `Flexible` + ellipsis; Backup (`_exportServers`) and Restore (`_importServers`, with `FilePicker` fallback for Android Scoped Storage after UID changes) live in one ⋮ `PopupMenuButton` so they don't overlap the title on narrow phones
+- Saved-connection cards: tap = load into form (sets `_selectedProfile`), link icon = connect, swipe left (`_SwipeToReveal`, one open at a time via `_swipedProfile`) = red Delete button → confirm dialog. No bottom Delete button
+- Bottom buttons: with a profile loaded, **Update "name"** (`_updateSelectedProfile`) overwrites it directly (e.g. after editing only tunnels) + **Save as…** (name dialog); otherwise just **Save**
 - Tunnel rows: `List<_TunnelRow>` (each has `local`/`remote` TextEditingController); serialised by `_tunnelsString` getter
 
 ### PTY Tab (`pty_tab.dart`)
@@ -181,6 +202,7 @@ All three content tabs share `AppState.currentPath`:
 - `runCommand(String cmd)` — public method (called via GlobalKey or directly) to send a command to the running session
 - **Command suggestions**: `_trackInput(data)` intercepts `_terminal.onOutput` to maintain `_inputBuffer` (handles printable chars, backspace, Enter/Ctrl-C/Escape). After 300ms debounce, `_fetchSuggestions(prefix)` runs `grep -F '<prefix>' ~/.bash_history` via `executeCommandFast` (separate SSH channel, not the PTY). Results shown in `_SuggestionBar` — a 36px horizontal chip row between the terminal and `SpecialKeysBar`. Tapping a chip calls `_applySuggestion`: sends backspaces to clear the current input, then types the full command.
 - **Copy/paste**: `_copySelection()` reads `_terminalController.selection` (xterm `BufferRange`), calls `_terminal.buffer.getText(selection)`, copies to system clipboard, clears selection. A `ListenableBuilder` on `_terminalController` shows a floating Copy/Deselect overlay whenever the user has long-pressed a word in the terminal. `_pasteFromClipboard()` reads `Clipboard.getData('text/plain')` and writes to `_session.stdin`. A `_PasteBar` (always-visible) sits above the suggestion bar.
+- **Scrollback keyboard suppression**: passes `_scrollController` to `TerminalView` and wraps it in a `Listener` to detect vertical drag (`_isDragging`) and scrollback offset (`_isScrolledUp` when `maxScrollExtent - pixels > 8`). Sets `hardwareKeyboardOnly: _isScrolledUp || _isDragging` and calls `closeKeyboard()` / `TextInput.hide` so scrolling up or touching the terminal while viewing scrollback does not pop up the soft keyboard or jump the scroll position back to the bottom. Shows a floating `SCROLL  ✕` overlay button to jump back to the bottom.
 
 ### Files Tab (`file_edit_tab.dart`)
 - SFTP-based open/save of remote files; path field auto-syncs with `AppState.currentPath` when no file is open

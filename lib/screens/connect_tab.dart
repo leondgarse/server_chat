@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -33,9 +34,11 @@ class _ConnectTabState extends State<ConnectTab> {
 
   // Saved named profiles  { name: {host,port,user,pass,key} }
   Map<String, Map<String, String>> _profiles = {};
-  /// Name of the profile currently loaded into the form — the bottom Delete
+  /// Name of the profile currently loaded into the form — the bottom Update
   /// button acts on this one, and its card is highlighted in the list.
   String? _selectedProfile;
+  /// Profile card currently swiped open to show its Delete button.
+  String? _swipedProfile;
 
   @override
   void initState() {
@@ -66,6 +69,83 @@ class _ConnectTabState extends State<ConnectTab> {
     return File('${dir.path}/ssh_config.json');
   }
 
+  Future<File?> _getExternalBackupFile({bool createDir = false}) async {
+    try {
+      if (Platform.isAndroid) {
+        final dir = Directory('/storage/emulated/0/Download');
+        if (await dir.exists()) {
+          return File('${dir.path}/server_chat_servers.json');
+        }
+      } else {
+        final home = Platform.environment['HOME'];
+        if (home != null && home.isNotEmpty) {
+          final dir = Directory('$home/.config/server_chat');
+          if (createDir && !await dir.exists()) {
+            await dir.create(recursive: true);
+          }
+          if (createDir || await dir.exists()) {
+            return File('${dir.path}/server_chat_servers.json');
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Map<String, dynamic> _buildFullSnapshot() => {
+        ..._currentConfig,
+        'profiles': _profiles,
+      };
+
+  Future<void> _syncExternalBackup() async {
+    final payload = const JsonEncoder.withIndent('  ').convert(_buildFullSnapshot());
+    try {
+      final file = await _getConfigFile();
+      await file.writeAsString(payload);
+    } catch (_) {}
+    try {
+      final ext = await _getExternalBackupFile(createDir: true);
+      if (ext != null) {
+        await ext.writeAsString(payload);
+      }
+    } catch (_) {}
+  }
+
+  Future<bool> _applyBackupJson(String raw) async {
+    final j = jsonDecode(raw) as Map<String, dynamic>;
+    final prefs = await SharedPreferences.getInstance();
+    Map<String, Map<String, String>> loadedProfiles = {};
+    if (j['profiles'] is Map) {
+      final pMap = j['profiles'] as Map;
+      loadedProfiles = pMap.map(
+        (k, v) => MapEntry(
+          k.toString(),
+          (v as Map).map((pk, pv) => MapEntry(pk.toString(), pv?.toString() ?? '')),
+        ),
+      );
+      await prefs.setString('ssh_profiles', jsonEncode(loadedProfiles));
+    }
+    final cfg = {
+      for (final e in j.entries)
+        if (e.value is String) e.key: e.value as String,
+    };
+    for (final e in cfg.entries) {
+      await prefs.setString(e.key, e.value);
+    }
+    if (mounted) {
+      setState(() {
+        if ((cfg['host'] ?? '').isNotEmpty || _hostController.text.isEmpty) {
+          _applyConfig({..._currentConfig, ...cfg});
+        }
+        if (loadedProfiles.isNotEmpty) {
+          _profiles = {..._profiles, ...loadedProfiles};
+        }
+      });
+    }
+    await _syncExternalBackup();
+    return true;
+  }
+
   Future<void> _loadAll() async {
     final prefs = await SharedPreferences.getInstance();
 
@@ -75,18 +155,26 @@ class _ConnectTabState extends State<ConnectTab> {
       if (await file.exists()) {
         final j = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
         if (mounted) {
-          setState(() => _applyConfig(j.map((k, v) => MapEntry(k, '${v ?? ''}'))));
+          setState(() {
+            _applyConfig({
+              for (final e in j.entries)
+                if (e.value is! Map) e.key: '${e.value ?? ''}',
+            });
+            if (j['profiles'] is Map && _profiles.isEmpty) {
+              final decoded = j['profiles'] as Map;
+              _profiles = decoded.map((k, v) =>
+                  MapEntry(k.toString(), Map<String, String>.from(v as Map)));
+            }
+          });
         }
       }
     } catch (_) {
       try {
         if (mounted) setState(() {
-          _hostController.text = prefs.getString('host') ?? '';
-          _portController.text = prefs.getString('port') ?? '22';
-          _userController.text = prefs.getString('user') ?? '';
-          _passController.text = prefs.getString('pass') ?? '';
-          _keyController.text  = prefs.getString('key')  ?? '';
-          _loadTunnelRows(prefs.getString('tunnels') ?? '');
+          _applyConfig({
+            for (final k in _currentConfig.keys)
+              if (prefs.getString(k) != null) k: prefs.getString(k)!,
+          });
         });
       } catch (_) {}
     }
@@ -96,7 +184,7 @@ class _ConnectTabState extends State<ConnectTab> {
       final raw = prefs.getString('ssh_profiles');
       if (raw != null) {
         final decoded = jsonDecode(raw) as Map<String, dynamic>;
-        if (mounted) {
+        if (mounted && decoded.isNotEmpty) {
           setState(() {
             _profiles = decoded.map((k, v) =>
               MapEntry(k, Map<String, String>.from(v as Map)));
@@ -104,6 +192,16 @@ class _ConnectTabState extends State<ConnectTab> {
         }
       }
     } catch (_) {}
+
+    // If both last-used and profiles are empty (e.g. fresh reinstall), try external backup
+    if (_hostController.text.isEmpty && _profiles.isEmpty) {
+      try {
+        final ext = await _getExternalBackupFile();
+        if (ext != null && await ext.exists()) {
+          await _applyBackupJson(await ext.readAsString());
+        }
+      } catch (_) {}
+    }
   }
 
   /// Current form as the persisted config map (ssh_config.json / profile).
@@ -141,13 +239,10 @@ class _ConnectTabState extends State<ConnectTab> {
   Future<void> _saveLastUsed() async {
     final config = _currentConfig;
     try {
-      final file = await _getConfigFile();
-      await file.writeAsString(jsonEncode(config));
-    } catch (_) {}
-    try {
       final prefs = await SharedPreferences.getInstance();
       config.forEach((k, v) => prefs.setString(k, v));
     } catch (_) {}
+    await _syncExternalBackup();
   }
 
   Future<void> _saveProfilesToPrefs() async {
@@ -155,6 +250,69 @@ class _ConnectTabState extends State<ConnectTab> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('ssh_profiles', jsonEncode(_profiles));
     } catch (_) {}
+    await _syncExternalBackup();
+  }
+
+  Future<void> _exportServers() async {
+    await _syncExternalBackup();
+    final ext = await _getExternalBackupFile(createDir: true);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(ext != null
+            ? 'Backed up ${_profiles.length} saved connection(s) to ${ext.path}'
+            : 'Saved server configuration'),
+      ),
+    );
+  }
+
+  Future<void> _importServers() async {
+    // 1. Try direct read from standard backup path first
+    try {
+      final ext = await _getExternalBackupFile();
+      if (ext != null && await ext.exists()) {
+        final raw = await ext.readAsString();
+        if (raw.trim().isNotEmpty) {
+          await _applyBackupJson(raw);
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Restored from ${ext.path}')),
+            );
+          }
+          return;
+        }
+      }
+    } catch (_) {
+      // On Android 11+ after uninstall/reinstall with a new UID, direct File read
+      // of Download/server_chat_servers.json may require system file picker.
+    }
+
+    // 2. Fallback to FilePicker (works across any Android Scoped Storage UID change)
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['json'],
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
+      final picked = result.files.single;
+      final raw = picked.bytes != null
+          ? utf8.decode(picked.bytes!)
+          : (picked.path != null ? await File(picked.path!).readAsString() : '');
+      if (raw.trim().isEmpty) return;
+      await _applyBackupJson(raw);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Imported ${_profiles.length} connection(s)')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Import failed: $e')),
+        );
+      }
+    }
   }
 
   void _loadProfile(String name) {
@@ -164,6 +322,19 @@ class _ConnectTabState extends State<ConnectTab> {
       _selectedProfile = name;
       _applyConfig(p);
     });
+  }
+
+  /// Overwrite the loaded profile with the form as-is (e.g. after editing
+  /// only its tunnels) — no name dialog.
+  Future<void> _updateSelectedProfile() async {
+    final name = _selectedProfile;
+    if (name == null) return;
+    setState(() => _profiles[name] = _currentConfig);
+    await _saveProfilesToPrefs();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Updated "$name"'), duration: const Duration(seconds: 1)));
+    }
   }
 
   Future<void> _saveProfileDialog() async {
@@ -227,17 +398,17 @@ class _ConnectTabState extends State<ConnectTab> {
     return trimmed.characters.first.toUpperCase();
   }
 
-  /// Contact-list style row: avatar + name/details, a Connect action where the
-  /// delete button used to be, and delete tucked into the overflow menu.
+  /// Contact-list style row: avatar + name/details and a Connect action;
+  /// swipe left to reveal Delete.
   Widget _buildProfileTile(String name) {
     final p = _profiles[name]!;
     final color = _avatarColor(name);
     final selected = _selectedProfile == name;
-    return Card(
+    final card = Card(
       elevation: 0,
       margin: const EdgeInsets.symmetric(vertical: 4),
-      // The selected card is what the bottom Delete button targets, so make
-      // the selection visible rather than implicit.
+      // The selected card is what the bottom Update button saves into, so
+      // make the selection visible rather than implicit.
       color: selected
           ? AppTheme.primaryBlue.withValues(alpha: 0.08)
           : null,
@@ -272,7 +443,10 @@ class _ConnectTabState extends State<ConnectTab> {
           overflow: TextOverflow.ellipsis,
         ),
         // Tap still just fills the form, as before.
-        onTap: () => _loadProfile(name),
+        onTap: () {
+          if (_swipedProfile != null) setState(() => _swipedProfile = null);
+          _loadProfile(name);
+        },
         trailing: IconButton(
           icon: const Icon(Icons.link, size: 22),
           color: AppTheme.primaryBlue,
@@ -280,6 +454,22 @@ class _ConnectTabState extends State<ConnectTab> {
           onPressed: () => _connectToProfile(name),
         ),
       ),
+    );
+    return _SwipeToReveal(
+      key: ValueKey('swipe-$name'),
+      open: _swipedProfile == name,
+      onOpenChanged: (o) => setState(() {
+        if (o) {
+          _swipedProfile = name;
+        } else if (_swipedProfile == name) {
+          _swipedProfile = null;
+        }
+      }),
+      action: _SwipeDeleteButton(onTap: () {
+        setState(() => _swipedProfile = null);
+        _confirmDeleteProfile(name);
+      }),
+      child: card,
     );
   }
 
@@ -387,12 +577,39 @@ class _ConnectTabState extends State<ConnectTab> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Row(children: [
+        // Flexible + ellipsis so the title never runs under the actions on
+        // narrow phones.
+        title: const Row(mainAxisSize: MainAxisSize.min, children: [
           Icon(Icons.terminal, color: Color(0xFF0D33F2)),
           SizedBox(width: 8),
-          Text('TermiConnect'),
+          Flexible(child: Text('TermiConnect', overflow: TextOverflow.ellipsis)),
         ]),
-        actions: const [ThemeSwitchButton()],
+        actions: [
+          const ThemeSwitchButton(),
+          PopupMenuButton<String>(
+            tooltip: 'Backup / restore',
+            onSelected: (v) => v == 'backup' ? _exportServers() : _importServers(),
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'backup',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.upload_file_outlined),
+                  title: Text('Backup servers'),
+                  subtitle: Text('Downloads/server_chat_servers.json'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'restore',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.download_outlined),
+                  title: Text('Restore servers'),
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
@@ -475,6 +692,7 @@ class _ConnectTabState extends State<ConnectTab> {
                 flex: 3,
                 child: TextField(
                   controller: _hostController,
+                  onChanged: (_) => setState(() {}),
                   decoration: const InputDecoration(
                       labelText: 'Hostname / IP', prefixIcon: Icon(Icons.dns)),
                 ),
@@ -587,34 +805,33 @@ class _ConnectTabState extends State<ConnectTab> {
             const SizedBox(height: 24),
 
             // ── Buttons ───────────────────────────────────────────────────
-            // CONNECT now lives on each saved-connection card, so the primary
-            // action down here is Delete (acts on the selected profile).
+            // CONNECT lives on each saved-connection card and Delete is a
+            // swipe-left on the card. With a profile loaded, the main action
+            // saves straight back into it (e.g. after editing only tunnels).
             Row(children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: _selectedProfile == null
-                      ? null
-                      : () => _confirmDeleteProfile(_selectedProfile!),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: Colors.red,
-                    side: BorderSide(
-                      color: _selectedProfile == null
-                          ? Theme.of(context).disabledColor
-                          : Colors.red,
-                    ),
+              if (_selectedProfile != null) ...[
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _updateSelectedProfile,
+                    icon: const Icon(Icons.save_outlined, size: 18),
+                    label: Text('Update "${_selectedProfile!}"',
+                        overflow: TextOverflow.ellipsis),
                   ),
-                  icon: const Icon(Icons.delete_outline, size: 18),
-                  label: Text(_selectedProfile == null
-                      ? 'DELETE'
-                      : 'DELETE "${_selectedProfile!}"'),
                 ),
-              ),
-              const SizedBox(width: 12),
-              OutlinedButton.icon(
-                onPressed: _saveProfileDialog,
-                icon: const Icon(Icons.bookmark_add_outlined, size: 18),
-                label: const Text('Save'),
-              ),
+                const SizedBox(width: 12),
+                OutlinedButton.icon(
+                  onPressed: _saveProfileDialog,
+                  icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+                  label: const Text('Save as…'),
+                ),
+              ] else
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _saveProfileDialog,
+                    icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+                    label: const Text('Save'),
+                  ),
+                ),
             ]),
           ],
         ),
@@ -623,6 +840,47 @@ class _ConnectTabState extends State<ConnectTab> {
   }
 
   // ── Jump host section ───────────────────────────────────────────────────────
+
+  static bool _isPrivateHost(String h) {
+    h = h.trim();
+    if (h == 'localhost' || h.endsWith('.local') || h.endsWith('.lan')) return true;
+    final p = h.split('.').map(int.tryParse).toList();
+    if (p.length != 4 || p.any((x) => x == null)) return false;
+    final a = p[0]!, b = p[1]!;
+    return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) ||
+        (a == 100 && b >= 64 && b <= 127);
+  }
+
+  /// Jump host private while the target isn't → almost certainly filled in
+  /// the wrong way round.
+  bool get _looksReversed =>
+      _isPrivateHost(_jumpHostController.text) && !_isPrivateHost(_hostController.text);
+
+  /// Exchange the server fields with the jump-host fields.
+  void _swapJump() {
+    setState(() {
+      void sw(TextEditingController a, TextEditingController b) {
+        final t = a.text;
+        a.text = b.text;
+        b.text = t;
+      }
+      // An empty jump user means "same as target" — make it explicit first.
+      if (_jumpUserController.text.trim().isEmpty) {
+        _jumpUserController.text = _userController.text;
+      }
+      if (_jumpPassController.text.isEmpty && _jumpKeyController.text.isEmpty) {
+        _jumpPassController.text = _passController.text;
+        _jumpKeyController.text = _keyController.text;
+      }
+      sw(_hostController, _jumpHostController);
+      sw(_portController, _jumpPortController);
+      sw(_userController, _jumpUserController);
+      sw(_passController, _jumpPassController);
+      sw(_keyController, _jumpKeyController);
+    });
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Swapped — tap Connect, and save the profile again to keep it')));
+  }
 
   Widget _buildJumpSection() {
     return Column(
@@ -640,11 +898,34 @@ class _ConnectTabState extends State<ConnectTab> {
         ]),
         Text(
           _useJump
-              ? 'Connects to the jump host first, then to the server above from it. '
-                'Use the inner server\'s private address/port above.'
+              ? 'Order: this phone → JUMP HOST (first server you ssh into) → server above '
+                '(the inner one, as seen from the jump host). Like ssh -J jump inner.'
               : 'Reach an inner server through a public bastion (like ssh -J).',
           style: TextStyle(fontSize: 12, color: Colors.grey.shade500),
         ),
+        if (_useJump && _looksReversed) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: Colors.orange.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(children: [
+              const Icon(Icons.warning_amber_rounded, color: Colors.orange, size: 18),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Looks reversed: the jump host ${_jumpHostController.text.trim()} is a private '
+                  'address, so this device can\'t reach it directly. The jump host should be '
+                  'the public server.',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+              TextButton(onPressed: _swapJump, child: const Text('Swap')),
+            ]),
+          ),
+        ],
         if (_useJump) ...[
           const SizedBox(height: 16),
           Row(children: [
@@ -652,8 +933,9 @@ class _ConnectTabState extends State<ConnectTab> {
               flex: 3,
               child: TextField(
                 controller: _jumpHostController,
+                onChanged: (_) => setState(() {}),
                 decoration: const InputDecoration(
-                    labelText: 'Jump host / IP', prefixIcon: Icon(Icons.alt_route)),
+                    labelText: 'Jump host / IP (first hop)', prefixIcon: Icon(Icons.alt_route)),
               ),
             ),
             const SizedBox(width: 16),
@@ -696,6 +978,14 @@ class _ConnectTabState extends State<ConnectTab> {
                 helperText: 'Leave password and key empty to reuse the target\'s credentials',
                 alignLabelWithHint: true),
           ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: _swapJump,
+              icon: const Icon(Icons.swap_vert, size: 18),
+              label: const Text('Swap with server above'),
+            ),
+          ),
         ],
       ],
     );
@@ -727,6 +1017,93 @@ class _ConnectTabState extends State<ConnectTab> {
 }
 
 // ── Tunnel row model ──────────────────────────────────────────────────────────
+
+/// Horizontal swipe-left reveals [action] behind [child]; releasing past
+/// half the action width snaps open, otherwise it snaps shut.
+class _SwipeToReveal extends StatefulWidget {
+  final Widget child;
+  final Widget action;
+  final bool open;
+  final ValueChanged<bool> onOpenChanged;
+  static const double actionWidth = 88;
+
+  const _SwipeToReveal({
+    super.key,
+    required this.child,
+    required this.action,
+    required this.open,
+    required this.onOpenChanged,
+  });
+
+  @override
+  State<_SwipeToReveal> createState() => _SwipeToRevealState();
+}
+
+class _SwipeToRevealState extends State<_SwipeToReveal> {
+  /// 0 = closed, -actionWidth = fully open. Non-null only while dragging.
+  double? _dragDx;
+
+  double get _dx => _dragDx ?? (widget.open ? -_SwipeToReveal.actionWidth : 0);
+
+  @override
+  Widget build(BuildContext context) {
+    const w = _SwipeToReveal.actionWidth;
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragStart: (_) => setState(() => _dragDx = _dx),
+      onHorizontalDragUpdate: (d) =>
+          setState(() => _dragDx = ((_dragDx ?? 0) + d.delta.dx).clamp(-w * 1.2, 0.0)),
+      onHorizontalDragEnd: (d) {
+        final v = d.primaryVelocity ?? 0;
+        final open = v < -300 || (v <= 300 && _dx < -w / 2);
+        setState(() => _dragDx = null);
+        if (open != widget.open) widget.onOpenChanged(open);
+      },
+      child: Stack(children: [
+        // Only painted while slid — the selected card is translucent and
+        // would otherwise show the red button through it.
+        if (_dx < 0) Positioned.fill(
+          child: Padding(
+            // Match the Card's vertical margin so the button lines up.
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: SizedBox(width: w, child: widget.action),
+            ),
+          ),
+        ),
+        AnimatedContainer(
+          duration: _dragDx == null ? const Duration(milliseconds: 180) : Duration.zero,
+          curve: Curves.easeOut,
+          transform: Matrix4.translationValues(_dx, 0, 0),
+          child: widget.child,
+        ),
+      ]),
+    );
+  }
+}
+
+class _SwipeDeleteButton extends StatelessWidget {
+  final VoidCallback onTap;
+  const _SwipeDeleteButton({required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.red,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: const Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+          Icon(Icons.delete_outline, color: Colors.white),
+          SizedBox(height: 2),
+          Text('Delete', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
+        ]),
+      ),
+    );
+  }
+}
 
 class _TunnelRow {
   final TextEditingController local;

@@ -25,6 +25,11 @@ class SSHJumpHost {
   });
 }
 
+/// Without these a wrong host/port (e.g. a private IP that's only reachable
+/// from a bastion) leaves the app stuck on "CONNECTING" forever.
+const Duration _tcpTimeout = Duration(seconds: 15);
+const Duration _authTimeout = Duration(seconds: 25);
+
 class SSHService {
   SSHClient? _client;
   SSHClient? _jumpClient;
@@ -51,6 +56,11 @@ class SSHService {
   void Function()? onDisconnected;
 
   bool get isConnected => _client != null && !_client!.isClosed;
+
+  /// `user@host:port[ via jump]` of the current connection (set on connect).
+  String? get serverKey => _serverKey;
+  String? _serverKey;
+  bool isSameServerAs(String? key) => key != null && key == _serverKey;
   String get homeDir => _homeDir ?? '/';
 
   Future<void> connect({
@@ -62,10 +72,22 @@ class SSHService {
     String? tunnels,
     SSHJumpHost? jump,
   }) async {
+    // Switching servers: tear the old connection down first. Otherwise its
+    // client, jump client, persistent shell and tunnel ports stay alive, and
+    // its late `done` would later wipe out the new connection.
+    if (_client != null || _jumpClient != null) disconnect();
+    _serverKey = '$username@$host:$port${jump == null ? '' : ' via ${jump.username}@${jump.host}:${jump.port}'}';
     try {
-      final socket = jump != null
-          ? await _openViaJump(jump, host, port)
-          : await SSHSocket.connect(host, port);
+      final SSHSocket socket;
+      if (jump != null) {
+        socket = await _openViaJump(jump, host, port);
+      } else {
+        try {
+          socket = await SSHSocket.connect(host, port, timeout: _tcpTimeout);
+        } catch (e) {
+          throw Exception('Cannot reach $host:$port — $e');
+        }
+      }
 
       _client = SSHClient(
         socket,
@@ -77,11 +99,17 @@ class SSHService {
         keepAliveInterval: const Duration(seconds: 20),
       );
 
-      await _client!.authenticated;
+      await _client!.authenticated.timeout(_authTimeout,
+          onTimeout: () => throw TimeoutException(
+              'No SSH login response from $host:$port after ${_authTimeout.inSeconds}s'));
 
       // Detect unexpected drops (network loss, server restart, keepalive timeout).
-      _client!.done.then((_) => _handleUnexpectedDisconnect())
-                   .catchError((_) => _handleUnexpectedDisconnect());
+      // Only react if this client is still the current one (not replaced).
+      final client = _client!;
+      void onDone() {
+        if (identical(_client, client)) _handleUnexpectedDisconnect();
+      }
+      client.done.then((_) => onDone()).catchError((_) => onDone());
 
       // Secondary timer: detects dead connections by checking isConnected.
       // We do NOT open a new SSH channel here — the protocol-level keepAliveInterval
@@ -116,8 +144,14 @@ class SSHService {
   Future<SSHSocket> _openViaJump(SSHJumpHost jump, String host, int port) async {
     final pass = jump.password;
     final key  = jump.privateKey;
+    final SSHSocket raw;
+    try {
+      raw = await SSHSocket.connect(jump.host, jump.port, timeout: _tcpTimeout);
+    } catch (e) {
+      throw Exception('Cannot reach jump host ${jump.host}:${jump.port} — $e');
+    }
     final jc = SSHClient(
-      await SSHSocket.connect(jump.host, jump.port),
+      raw,
       username: jump.username,
       onPasswordRequest: pass != null ? () => pass : null,
       identities: key != null ? [...SSHKeyPair.fromPem(key)] : null,
@@ -125,12 +159,14 @@ class SSHService {
     );
     _jumpClient = jc;
     try {
-      await jc.authenticated;
+      await jc.authenticated.timeout(_authTimeout,
+          onTimeout: () => throw TimeoutException('no login response'));
     } catch (e) {
       throw Exception('Jump host ${jump.host}: $e');
     }
     try {
-      return await jc.forwardLocal(host, port);
+      return await jc.forwardLocal(host, port).timeout(_tcpTimeout,
+          onTimeout: () => throw TimeoutException('timed out'));
     } catch (e) {
       throw Exception('Jump host could not reach $host:$port: $e');
     }

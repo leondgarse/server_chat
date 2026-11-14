@@ -173,12 +173,24 @@ class AppState extends ChangeNotifier {
     return true;
   }
 
+  /// Bumped on every successful connect. Tabs holding server-bound state (PTY
+  /// shell, tmux list, open file…) compare it to notice a switch to another
+  /// server, which never passes through a visible "disconnected" state.
+  int get connectionId => _connectionId;
+  int _connectionId = 0;
+
   /// "via user@bastion" label for the current connection, or null if direct.
   String? get jumpLabel => _jumpLabel;
   String? _jumpLabel;
 
   Future<void> connect(String host, int port, String username, String? password, String? privateKey, {String? tunnels, SSHJumpHost? jump}) async {
     _reconnectTimer?.cancel();
+    if (sshService.isConnected) {
+      // Switching servers: close the old one (SSHService.disconnect() doesn't
+      // fire onDisconnected, so no auto-reconnect to the old server).
+      sshService.disconnect();
+      _jumpLabel = null;
+    }
     _isConnecting = true;
     _lastError = null;
     notifyListeners();
@@ -195,6 +207,7 @@ class AppState extends ChangeNotifier {
       );
 
       if (sshService.isConnected) {
+        _connectionId++;
         _jumpLabel = jump == null ? null : '${jump.username}@${jump.host}';
         _currentPath = sshService.homeDir;
         _reconnectAttempts = 0;

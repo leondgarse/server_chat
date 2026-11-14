@@ -25,12 +25,12 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 - Path field automatically follows the current working directory from Shell
 - **Download to public Downloads folder**: files saved to `/storage/emulated/0/Download` on Android (visible to other apps), with fallback paths for other platforms
 
-### Claude Tab
-- Lists the [Claude Code](https://github.com/anthropics/claude-code) history sessions for the current directory (read from `~/.claude/projects/<encoded-path>/*.jsonl`, newest first) with title, age, message count and size
-- Tap a session → **Start in Remote Control**: runs `claude --resume <id> --remote-control` in a detached tmux session (`crc-<id8>`), so it keeps running after the app disconnects and can be continued from the Claude app / claude.ai/code
-- **New** starts a fresh `claude --remote-control [name]` session in the current directory
+### Agent Tab
+- Lists [Claude Code](https://github.com/anthropics/claude-code) (`~/.claude/projects/<encoded-path>/*.jsonl`) and **Antigravity CLI (`agy`)** (`~/.gemini/antigravity-cli/conversation_summaries.db`) history sessions for the current directory, newest first, with title, age, message count and size
+- Tap a session → **Start in Remote Control**: runs `claude --resume <id> --remote-control` (`crc-<id8>`) or `agy --conversation <id> --remote-control` (`arc-<id8>`) in a detached tmux session, so it keeps running after the app disconnects
+- **New** starts a fresh `claude --remote-control [name]` or `agy --remote-control` session in the current directory
 - Running RC sessions show an `RC` badge; open them to see the live pane output + session URL, attach the terminal (to answer trust / enable prompts), or stop them
-- Settings: custom claude command (alias / function / path) and optional `--dangerously-skip-permissions`
+- Settings: custom `claude` and `agy` commands (alias / function / path) and optional `--dangerously-skip-permissions`
 - Folder picker for working directory; automatically follows Shell/Files current path
 
 ### Tmux Tab

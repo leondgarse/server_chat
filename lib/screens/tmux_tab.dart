@@ -104,6 +104,9 @@ class _TmuxTabState extends State<TmuxTab> with AutomaticKeepAliveClientMixin {
   List<_SessionData> _sessions = [];
   bool _loading = false;
   String? _error;
+  /// AppState.connectionId the list was loaded for — a mismatch means we're
+  /// now on another server, so the list is stale.
+  int? _listConnId;
   // Session names whose tree tiles are expanded. Persisted across tab switches
   // (via AutomaticKeepAliveClientMixin) and across app restarts (SharedPreferences).
   final Set<String> _expandedSessions = {};
@@ -150,6 +153,7 @@ class _TmuxTabState extends State<TmuxTab> with AutomaticKeepAliveClientMixin {
   Future<void> _loadSessions() async {
     final state = context.read<AppState>();
     if (!state.isConnected) return;
+    _listConnId = state.connectionId;
 
     setState(() {
       _loading = true;
@@ -317,8 +321,16 @@ class _TmuxTabState extends State<TmuxTab> with AutomaticKeepAliveClientMixin {
     super.build(context);
     final state = context.watch<AppState>();
 
-    // Auto-load sessions whenever we become connected and have nothing loaded.
-    if (state.isConnected && _sessions.isEmpty && !_loading && _error == null) {
+    // Switched to another server: forget the old server's sessions.
+    if (state.isConnected && _listConnId != null && _listConnId != state.connectionId) {
+      _listConnId = state.connectionId;
+      _sessions = [];
+      _error = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _loadSessions();
+      });
+    } else if (state.isConnected && _sessions.isEmpty && !_loading && _error == null) {
+      // Auto-load sessions whenever we become connected and have nothing loaded.
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _loadSessions();
       });
@@ -852,6 +864,13 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
   double _dragAccum = 0; // accumulated vertical drag pixels
   bool _dragActive = false; // true once drag threshold crossed (survives rebuilds)
   String? _scrollTargetPaneId; // pane under the finger when drag started
+  // Full-screen apps with mouse reporting (Claude Code) keep their own
+  // scrollback; tmux history only holds what was printed before they started.
+  // For those we send wheel events into the pane instead of copy-mode.
+  String? _appScrollTarget; // pane last detected as such an app
+  DateTime _appScrollAt = DateTime(0);
+  int _appScrollW = 80, _appScrollH = 24;
+  int _appWheelAccum = 0;
   final GlobalKey _terminalKey = GlobalKey(); // for hit-testing pane at touch pos
   Timer? _longPressTimer; // long-press → enter copy mode
   // Manual pane zoom state — read from tmux on entry/refresh, toggled by AppBar btn.
@@ -997,11 +1016,65 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
   /// When scrolling down and the offset reaches 0 (bottom), exits copy-mode automatically.
   void _tmuxScroll(int lines) {
     if (!widget.state.sshService.isConnected) return;
-    if (!_inCopyMode) setState(() => _inCopyMode = true);
     final target = _currentTarget;
     final dir = lines > 0 ? 'scroll-up' : 'scroll-down';
     final count = lines.abs();
     final scrollKeys = List.filled(count, "tmux send-keys -X -t '$target' $dir").join('; ');
+
+    // Recently confirmed app pane (same gesture / wheel burst): just send
+    // wheel events, one per 3 lines like a real mouse notch.
+    if (!_inCopyMode &&
+        _appScrollTarget == target &&
+        DateTime.now().difference(_appScrollAt) < const Duration(milliseconds: 1500)) {
+      _appScrollAt = DateTime.now();
+      _appWheelAccum += lines;
+      final events = _appWheelAccum ~/ 3;
+      if (events == 0) return;
+      _appWheelAccum -= events * 3;
+      final btn = events > 0 ? 64 : 65; // SGR wheel up / down
+      final x = (_appScrollW / 2).ceil(), y = (_appScrollH / 2).ceil();
+      final send = List.filled(events.abs(),
+          "tmux send-keys -t '$target' -l \"\$(printf '\\033[<$btn;$x;${y}M')\"").join('; ');
+      widget.state.sshService.executeCommandPersistent(send)
+          .catchError((e) { debugPrint('[tmux-scroll] error: $e'); return ''; });
+      return;
+    }
+
+    if (!_inCopyMode) {
+      // Unknown pane: one round trip decides. Alt-screen + SGR mouse and not
+      // already in copy-mode → wheel event into the app; else copy-mode scroll.
+      final btn = lines > 0 ? 64 : 65;
+      widget.state.sshService.executeCommandPersistent(
+        "set -- \$(tmux display-message -p -t '$target' "
+        "'#{pane_in_mode} #{alternate_on} #{mouse_sgr_flag} #{pane_width} #{pane_height}'); "
+        "if [ \"\$1\" = 0 ] && [ \"\$2\" = 1 ] && [ \"\$3\" = 1 ]; then "
+        "tmux send-keys -t '$target' -l \"\$(printf '\\033[<$btn;%d;%dM' \$(( (\$4+1)/2 )) \$(( (\$5+1)/2 )))\"; "
+        "echo \"APP \$4 \$5\"; "
+        "else tmux copy-mode -t '$target'; $scrollKeys; "
+        "echo \"COPY \$(tmux display-message -p -t '$target' '#{scroll_position}')\"; fi",
+      ).then((out) {
+        if (!mounted) return;
+        final f = out.trim().split(RegExp(r'\s+'));
+        if (f.isNotEmpty && f[0] == 'APP') {
+          _appScrollTarget = target;
+          _appScrollAt = DateTime.now();
+          _appWheelAccum = 0;
+          _appScrollW = int.tryParse(f.length > 1 ? f[1] : '') ?? 80;
+          _appScrollH = int.tryParse(f.length > 2 ? f[2] : '') ?? 24;
+        } else if (f.isNotEmpty && f[0] == 'COPY') {
+          _appScrollTarget = null;
+          final offset = int.tryParse(f.length > 1 ? f[1] : '') ?? -1;
+          if (lines < 0 && offset == 0) {
+            // Scrolled down to the bottom on the first step — nothing to show.
+            widget.state.sshService.executeCommandPersistent(
+                "tmux send-keys -X -t '$target' cancel").catchError((_) => '');
+          } else {
+            setState(() => _inCopyMode = true);
+          }
+        }
+      }).catchError((e) { debugPrint('[tmux-scroll] error: $e'); });
+      return;
+    }
 
     if (lines < 0) {
       // Scroll-down: after scrolling, check if we've hit the bottom (offset=0).

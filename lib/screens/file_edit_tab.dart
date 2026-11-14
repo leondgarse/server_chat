@@ -29,6 +29,8 @@ class _FileEditTabState extends State<FileEditTab> {
   bool _isDownloading = false;
   double _uploadProgress = 0.0;
   String _lastKnownPath = '';
+  int? _seenConnId;
+  String? _seenServer;
 
   /// Decoded image bytes when the loaded file is an image; null for text files.
   Uint8List? _imageBytes;
@@ -197,6 +199,26 @@ class _FileEditTabState extends State<FileEditTab> {
 
   void _syncCurrentPath(AppState state) {
     if (!state.isConnected) return;
+    if (_seenConnId != null && _seenConnId != state.connectionId &&
+        !state.sshService.isSameServerAs(_seenServer)) {
+      // Another server: a file opened on the old one must not be saved
+      // (to the same path) on this one.
+      final hadFile = _contentController.text.isNotEmpty || _imageBytes != null;
+      _contentController.clear();
+      _imageBytes = null;
+      _imagePath = '';
+      _lastKnownPath = '';
+      if (hadFile) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                content: Text('Closed the open file — it was from the previous server')));
+          }
+        });
+      }
+    }
+    _seenConnId = state.connectionId;
+    _seenServer = state.sshService.serverKey;
     if (state.currentPath == _lastKnownPath) return;
     _lastKnownPath = state.currentPath;
     // Treat an open image like an open file — don't retarget the path field

@@ -23,6 +23,7 @@ class _TerminalTabState extends State<TerminalTab> with AutomaticKeepAliveClient
   final List<String> _cmdHistory = [];
   int _historyIndex = -1;
   bool _isExecuting = false;
+  String? _lastServer;
 
   @override
   bool get wantKeepAlive => true; // Keep state when switching tabs
@@ -216,6 +217,14 @@ class _TerminalTabState extends State<TerminalTab> with AutomaticKeepAliveClient
     super.build(context); // Required for AutomaticKeepAliveClientMixin
     final state = Provider.of<AppState>(context);
     final displayDir = state.isConnected ? state.currentPath : '~';
+    // Mark where output from a different server starts.
+    final server = state.isConnected ? state.sshService.serverKey : null;
+    if (server != null && server != _lastServer) {
+      if (_lastServer != null && _messages.isNotEmpty) {
+        _messages.add(ChatMessage(text: '── now connected to $server ──', isUser: false));
+      }
+      _lastServer = server;
+    }
 
     return Scaffold(
       appBar: AppBar(

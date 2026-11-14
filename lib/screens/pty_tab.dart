@@ -48,12 +48,21 @@ class PtyTab extends StatefulWidget {
 class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
   late Terminal _terminal;
   late TerminalController _terminalController;
+  final ScrollController _scrollController = ScrollController();
+  final GlobalKey<TerminalViewState> _terminalViewKey = GlobalKey<TerminalViewState>();
   SSHSession? _session;
   bool _isRunning = false;
   bool _starting = false;
   bool _exited = false;
+  /// AppState.connectionId the current shell belongs to.
+  int? _sessionConnId;
   int _lastCols = 80;
   int _lastRows = 24;
+
+  // Scrollback state: suppress soft keyboard while dragging or scrolled up viewing history
+  bool _isScrolledUp = false;
+  bool _isDragging = false;
+  double? _pointerDownY;
 
   // Command suggestion state
   final StringBuffer _inputBuffer = StringBuffer();
@@ -66,8 +75,34 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_onScrollChanged);
     _initTerminal();
     WidgetsBinding.instance.addPostFrameCallback((_) => _startSession());
+  }
+
+  void _onScrollChanged() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final scrolledUp = (pos.maxScrollExtent - pos.pixels) > 8.0;
+    if (scrolledUp != _isScrolledUp) {
+      setState(() => _isScrolledUp = scrolledUp);
+      if (scrolledUp) {
+        _terminalViewKey.currentState?.closeKeyboard();
+        SystemChannels.textInput.invokeMethod('TextInput.hide');
+      }
+    }
+  }
+
+  void _scrollToBottom() {
+    if (_scrollController.hasClients) {
+      _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+    }
+    if (_isScrolledUp || _isDragging) {
+      setState(() {
+        _isScrolledUp = false;
+        _isDragging = false;
+      });
+    }
   }
 
   void _initTerminal() {
@@ -152,6 +187,7 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
   }
 
   void _applySuggestion(String suggestion) {
+    _scrollToBottom();
     final current = _inputBuffer.toString();
     // Send backspaces to clear current input
     if (current.isNotEmpty) {
@@ -167,6 +203,8 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
   @override
   void dispose() {
     _suggestionDebounce?.cancel();
+    _scrollController.removeListener(_onScrollChanged);
+    _scrollController.dispose();
     _session?.close();
     super.dispose();
   }
@@ -176,6 +214,7 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
     if (!state.isConnected) return;
     if (_isRunning || _starting) return;
     _starting = true;
+    _sessionConnId = state.connectionId;
 
     setState(() { _exited = false; });
 
@@ -194,7 +233,10 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
         _terminal.write(utf8.decode(data, allowMalformed: true));
       });
       session.done.then((_) {
-        if (mounted) setState(() { _isRunning = false; _exited = true; });
+        // Ignore a replaced shell (e.g. the old server's after a switch).
+        if (mounted && identical(_session, session)) {
+          setState(() { _isRunning = false; _exited = true; });
+        }
       });
 
       final path = state.currentPath;
@@ -234,6 +276,7 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
   }
 
   void _pasteFromClipboard() {
+    _scrollToBottom();
     Clipboard.getData('text/plain').then((data) {
       final text = data?.text;
       if (text != null && text.isNotEmpty) {
@@ -245,6 +288,7 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
   /// Send a command to the running PTY session (called from TerminalTab).
   void runCommand(String cmd) {
     if (_session == null || !_isRunning) return;
+    _scrollToBottom();
     _session!.stdin.add(utf8.encode('$cmd\r'));
   }
 
@@ -254,6 +298,7 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
 
   // xterm modifier encoding: code = 1 + Shift(1) + Alt(2) + Ctrl(4)
   void _sendKey(String key) {
+    _scrollToBottom();
     final dashIdx = key.indexOf('-');
     if (dashIdx > 0) {
       final mods = key.substring(0, dashIdx);
@@ -310,8 +355,15 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
     final state = Provider.of<AppState>(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    // Auto-start when connection becomes available
-    if (state.isConnected && !_isRunning && !_exited) {
+    // Connected to a different server: drop the old shell and start fresh.
+    if (state.isConnected && _sessionConnId != null &&
+        _sessionConnId != state.connectionId && !_starting) {
+      _sessionConnId = state.connectionId;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _reconnect();
+      });
+    } else if (state.isConnected && !_isRunning && !_exited) {
+      // Auto-start when connection becomes available
       WidgetsBinding.instance.addPostFrameCallback((_) => _startSession());
     }
 
@@ -347,13 +399,51 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
                 Expanded(
                   child: Stack(
                     children: [
-                      TerminalView(
-                        _terminal,
-                        controller: _terminalController,
-                        theme: isDark ? TerminalThemes.defaultTheme : _lightTerminalTheme,
-                        textStyle: const TerminalStyle(fontSize: 13),
-                        padding: const EdgeInsets.all(4),
+                      Listener(
+                        onPointerDown: (e) {
+                          _pointerDownY = e.localPosition.dy;
+                          _isDragging = false;
+                        },
+                        onPointerMove: (e) {
+                          final startY = _pointerDownY;
+                          if (startY != null && !_isDragging && (e.localPosition.dy - startY).abs() > 4.0) {
+                            setState(() => _isDragging = true);
+                            _terminalViewKey.currentState?.closeKeyboard();
+                            SystemChannels.textInput.invokeMethod('TextInput.hide');
+                          }
+                        },
+                        onPointerUp: (_) {
+                          _pointerDownY = null;
+                          if (_isDragging) setState(() => _isDragging = false);
+                        },
+                        onPointerCancel: (_) {
+                          _pointerDownY = null;
+                          if (_isDragging) setState(() => _isDragging = false);
+                        },
+                        child: TerminalView(
+                          _terminal,
+                          key: _terminalViewKey,
+                          controller: _terminalController,
+                          scrollController: _scrollController,
+                          theme: isDark ? TerminalThemes.defaultTheme : _lightTerminalTheme,
+                          textStyle: const TerminalStyle(fontSize: 13),
+                          padding: const EdgeInsets.all(4),
+                          // Suppress soft keyboard pop-up while scrolled up viewing history or dragging.
+                          hardwareKeyboardOnly: _isScrolledUp || _isDragging,
+                        ),
                       ),
+                      // Scrollback indicator: tap to jump back to bottom and re-enable keyboard input.
+                      if (_isScrolledUp)
+                        Positioned(
+                          top: 6,
+                          right: 6,
+                          child: _OverlayButton(
+                            icon: Icons.vertical_align_bottom,
+                            label: 'SCROLL  ✕',
+                            color: Colors.orange,
+                            onTap: _scrollToBottom,
+                          ),
+                        ),
                       // Copy/paste overlay: appears when text is selected in the terminal.
                       ListenableBuilder(
                         listenable: _terminalController,

@@ -172,10 +172,12 @@ class _SpecialKeysBarState extends State<SpecialKeysBar> {
       _ArrowBtn(icon: Icons.arrow_drop_down, onTap: () => _tapArrow('Down')),
       _ArrowBtn(icon: Icons.arrow_right,     onTap: () => _tapArrow('Right')),
     ];
-    // Backtick and pipe — useful for shell work; fixed narrow width
+    // Backtick, pipe and dash — common in shell work (dash is buried on mobile
+    // symbol pages); fixed narrow width, sits just left of RET
     final extraKeys = [
       _FixedKeyBtn(label: '`',  width: 36, onTap: () { HapticFeedback.lightImpact(); widget.onKey('`'); }),
       _FixedKeyBtn(label: '|',  width: 36, onTap: () { HapticFeedback.lightImpact(); widget.onKey('|'); }),
+      _FixedKeyBtn(label: '-',  width: 36, onTap: () { HapticFeedback.lightImpact(); widget.onKey('-'); }),
     ];
     // RET fills remaining space (Expanded), consistent with original behaviour
     final retBtn = Expanded(
