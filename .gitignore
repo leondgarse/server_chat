@@ -73,3 +73,8 @@ termius.jpg
 
 # Flutter plugins file (regenerated on pub get)
 .flutter-plugins
+
+# Signing keys — never commit
+keys/
+*.jks
+*.keystore
