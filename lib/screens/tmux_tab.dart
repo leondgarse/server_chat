@@ -907,9 +907,11 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
   Future<void> _loadWindowPaneData() async {
     try {
       final out = await widget.state.sshService.executeCommandPersistent(
-        'tmux list-panes -t ${widget.sessionName} -a -F '
-        '"#{window_index}|||#{window_name}|||#{window_active}|||#{pane_index}|||#{pane_id}|||#{pane_active}|||#{pane_width}|||#{pane_height}|||#{pane_left}|||#{pane_top}|||#{pane_current_command}|||#{window_zoomed_flag}"'
-        ' 2>/dev/null',
+        // -s = all panes of THIS session. (-a would list every session and
+        // ignore -t, mixing in e.g. agent-rc's windows → wrong active window.)
+        "tmux list-panes -s -t '=${widget.sessionName}' -F \""
+        '#{window_index}|||#{window_name}|||#{window_active}|||#{pane_index}|||#{pane_id}|||#{pane_active}|||#{pane_width}|||#{pane_height}|||#{pane_left}|||#{pane_top}|||#{pane_current_command}|||#{window_zoomed_flag}'
+        '" 2>/dev/null',
       );
       final Map<int, Map<String, dynamic>> winMeta = {};
       final Map<int, List<_PaneData>> winPanes = {};

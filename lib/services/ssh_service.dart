@@ -25,10 +25,28 @@ class SSHJumpHost {
   });
 }
 
+/// One directory entry from [SSHService.listDirEntries].
+class RemoteEntry {
+  final String name;
+  final String path;
+  final bool isDir;
+  final bool isLink;
+  final int? size;
+  const RemoteEntry(this.name, this.path, {required this.isDir, this.isLink = false, this.size});
+}
+
 /// Without these a wrong host/port (e.g. a private IP that's only reachable
 /// from a bastion) leaves the app stuck on "CONNECTING" forever.
 const Duration _tcpTimeout = Duration(seconds: 15);
 const Duration _authTimeout = Duration(seconds: 25);
+
+/// Plain (non-login) `bash` over SSH only gets sshd's minimal PATH, which
+/// misses Homebrew (macOS: /opt/homebrew/bin, /usr/local/bin) and per-user
+/// installs (~/.local/bin). tmux there → every fast/persistent tmux command
+/// fails silently (zoom, copy sheet, scroll) while login-shell calls work.
+/// Appended, so servers whose PATH already finds tmux are unaffected.
+const String _pathFix =
+    r'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin"; ';
 
 class SSHService {
   SSHClient? _client;
@@ -51,6 +69,28 @@ class SSHService {
   String? _persistentEndPattern;
   Future<void> _persistentLock = Future.value();
   int _persistentSeq = 0;
+
+  // One shared SFTP session per connection. Each `_client.sftp()` opens a new
+  // channel and dartssh2's SftpClient.close() never closes it, so opening one
+  // per call (tree browsing, multi-file upload…) leaks channels until the
+  // server's MaxSessions limit makes every new channel fail.
+  SftpClient? _sftp;
+  Future<SftpClient>? _sftpOpening;
+
+  Future<SftpClient> _getSftp() async {
+    final cached = _sftp;
+    if (cached != null) return cached;
+    final client = _client;
+    if (client == null) throw Exception('Not connected to SSH server');
+    final opening = _sftpOpening ??= client.sftp();
+    try {
+      final sftp = await opening;
+      if (identical(_client, client)) _sftp = sftp;
+      return sftp;
+    } finally {
+      if (identical(_sftpOpening, opening)) _sftpOpening = null;
+    }
+  }
 
   /// Called when the connection drops unexpectedly (not from a deliberate disconnect()).
   void Function()? onDisconnected;
@@ -180,6 +220,8 @@ class SSHService {
     _keepAliveTimer = null;
     _client = null;
     _resetPersistent();
+    _sftp = null;
+    _sftpOpening = null;
     _jumpClient?.close();
     _jumpClient = null;
     _closeLocalForwards();
@@ -247,6 +289,8 @@ class SSHService {
     _client = null; // clear first so _handleUnexpectedDisconnect is a no-op
     _homeDir = null;
     _resetPersistent();
+    _sftp = null;
+    _sftpOpening = null;
     _closeLocalForwards();
     c?.close();
     _jumpClient?.close();
@@ -302,7 +346,7 @@ class SSHService {
   /// need the user's PATH or shell startup files.
   Future<String> executeCommandFast(String command) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    final session = await _client!.execute('bash -c ${_shellEscape(command)}');
+    final session = await _client!.execute('bash -c ${_shellEscape(_pathFix + command)}');
     final out = StringBuffer();
     final done = Completer<void>();
     session.stdout.listen(
@@ -340,6 +384,7 @@ class SSHService {
         onError: (_) => _resetPersistent(),
       );
       s.stderr.listen((_) {}); // discard interactive bash noise
+      s.stdin.add(Uint8List.fromList(utf8.encode('$_pathFix\n')));
       // Fail any in-flight command if the channel closes.
       s.done.then((_) => _resetPersistent()).catchError((_) => _resetPersistent());
     })();
@@ -534,7 +579,7 @@ class SSHService {
   Future<Uint8List> readFileBytes(String path, {int maxBytes = 20 * 1024 * 1024}) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
     final resolved = resolvePath(path);
-    final sftp = await _client!.sftp();
+    final sftp = await _getSftp();
     final remote = await sftp.open(resolved, mode: SftpFileOpenMode.read);
     try {
       final stat = await remote.stat();
@@ -570,7 +615,7 @@ class SSHService {
     void Function(int sent, int total)? onProgress,
   }) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    final sftp = await _client!.sftp();
+    final sftp = await _getSftp();
     final localFile = File(localPath);
     final total = await localFile.length();
     final remote = await sftp.open(
@@ -596,7 +641,7 @@ class SSHService {
     void Function(int received, int total)? onProgress,
   }) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    final sftp = await _client!.sftp();
+    final sftp = await _getSftp();
     final remote = await sftp.open(remotePath, mode: SftpFileOpenMode.read);
     final stat = await remote.stat();
     final total = stat.size ?? 0;
@@ -617,7 +662,7 @@ class SSHService {
   /// Check whether a remote path is a directory (via SFTP stat).
   Future<bool> isRemoteDirectory(String remotePath) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    final sftp = await _client!.sftp();
+    final sftp = await _getSftp();
     try {
       final stat = await sftp.stat(remotePath);
       return stat.isDirectory;
@@ -629,7 +674,7 @@ class SSHService {
   /// Check whether a remote path exists as a file (via SFTP stat).
   Future<bool> isRemoteFile(String remotePath) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    final sftp = await _client!.sftp();
+    final sftp = await _getSftp();
     try {
       final stat = await sftp.stat(remotePath);
       return !stat.isDirectory;
@@ -761,9 +806,85 @@ done
     return entries;
   }
 
+  /// Entries of [remotePath] (no `.`/`..`), symlinks resolved so a link to a
+  /// directory is reported as a directory. Directories first, then by name.
+  Future<List<RemoteEntry>> listDirEntries(String remotePath) async {
+    if (!isConnected) throw Exception('Not connected to SSH server');
+    final dir = resolvePath(remotePath);
+    final sftp = await _getSftp();
+    final out = <RemoteEntry>[];
+    await for (final batch in sftp.readdir(dir)) {
+      for (final n in batch) {
+        if (n.filename == '.' || n.filename == '..') continue;
+        final path = dir == '/' ? '/${n.filename}' : '$dir/${n.filename}';
+        var isDir = n.attr.isDirectory;
+        var size = n.attr.size;
+        final isLink = n.attr.isSymbolicLink;
+        if (isLink) {
+          try {
+            final st = await sftp.stat(path);
+            isDir = st.isDirectory;
+            size = st.size;
+          } catch (_) {} // dangling link → leave as a file
+        }
+        out.add(RemoteEntry(n.filename, path, isDir: isDir, isLink: isLink, size: size));
+      }
+    }
+    out.sort((a, b) {
+      if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return out;
+  }
+
+  /// Upload several local files into [remoteDir] over one SFTP session.
+  /// [onProgress] gets bytes sent/total across all files and the current name.
+  /// Returns the names that failed (with their errors); others succeeded.
+  Future<Map<String, String>> uploadFiles(
+    List<({String localPath, String name})> files,
+    String remoteDir, {
+    void Function(int sent, int total, String name)? onProgress,
+  }) async {
+    if (!isConnected) throw Exception('Not connected to SSH server');
+    final dir = resolvePath(remoteDir);
+    final sftp = await _getSftp();
+    var total = 0;
+    for (final f in files) {
+      try { total += await File(f.localPath).length(); } catch (_) {}
+    }
+    var sent = 0;
+    final failed = <String, String>{};
+    for (final f in files) {
+      final remotePath = dir == '/' ? '/${f.name}' : '$dir/${f.name}';
+      final before = sent;
+      try {
+        final remote = await sftp.open(
+          remotePath,
+          mode: SftpFileOpenMode.create | SftpFileOpenMode.write | SftpFileOpenMode.truncate,
+        );
+        try {
+          await remote.write(File(f.localPath).openRead().map((chunk) {
+            final bytes = Uint8List.fromList(chunk);
+            sent += bytes.length;
+            onProgress?.call(sent, total, f.name);
+            return bytes;
+          }));
+        } finally {
+          await remote.close();
+        }
+      } catch (e) {
+        failed[f.name] = '$e';
+        // Count the rest of this file as done so the bar keeps moving.
+        try { sent = before + await File(f.localPath).length(); } catch (_) {}
+        onProgress?.call(sent, total, f.name);
+      }
+    }
+    return failed;
+  }
+
   Future<List<SftpName>> sftpListDir(String remotePath) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    final sftp = await _client!.sftp();
+    final sftp = await _getSftp();
     final items = <SftpName>[];
     await for (final batch in sftp.readdir(remotePath)) {
       items.addAll(batch);
@@ -778,7 +899,7 @@ done
     void Function(String file, double progress)? onProgress,
   }) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    final sftp = await _client!.sftp();
+    final sftp = await _getSftp();
 
     Future<void> doUpload(String localPath, String remotePath) async {
       try { await sftp.mkdir(remotePath); } catch (_) {}

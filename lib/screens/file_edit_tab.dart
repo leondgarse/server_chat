@@ -8,6 +8,7 @@ import '../models/app_state.dart';
 import '../utils/text_truncator.dart';
 import '../utils/theme.dart';
 import '../widgets/remote_path_picker.dart';
+import '../widgets/remote_dir_tree.dart';
 import '../widgets/connection_button.dart';
 import '../widgets/theme_switch_button.dart';
 
@@ -31,6 +32,16 @@ class _FileEditTabState extends State<FileEditTab> {
   String _lastKnownPath = '';
   int? _seenConnId;
   String? _seenServer;
+
+  // ── Directory tree (left panel) ──
+  /// Root of the tree; null until a folder is opened (or the toggle is used).
+  String? _treeRoot;
+  bool _treeVisible = false;
+  /// Folder selected in the tree — where uploads go.
+  String? _targetDir;
+  /// File currently open in the editor/preview (highlighted in the tree).
+  String? _openFile;
+  final GlobalKey<RemoteDirTreeState> _treeKey = GlobalKey<RemoteDirTreeState>();
 
   /// Decoded image bytes when the loaded file is an image; null for text files.
   Uint8List? _imageBytes;
@@ -146,6 +157,7 @@ class _FileEditTabState extends State<FileEditTab> {
         setState(() {
           _imageBytes = bytes;
           _imagePath = path;
+          _openFile = state.sshService.resolvePath(path);
           _contentController.text = '';
         });
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -157,6 +169,7 @@ class _FileEditTabState extends State<FileEditTab> {
       setState(() {
         _imageBytes = null;
         _imagePath = '';
+        _openFile = state.sshService.resolvePath(path);
       });
       _contentController.text = content;
       if (mounted) {
@@ -167,9 +180,80 @@ class _FileEditTabState extends State<FileEditTab> {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error loading file: $e')));
       }
     } finally {
-      setState(() => _isLoading = false);
+      if (mounted) setState(() => _isLoading = false);
     }
   }
+
+  static String _parentOf(String path) {
+    final i = path.lastIndexOf('/');
+    if (i < 0) return '';
+    return i == 0 ? '/' : path.substring(0, i);
+  }
+
+  /// Open whatever the path field (or [p]) points at: a folder opens in the
+  /// tree, a file opens in the editor.
+  Future<void> _openPath([String? p]) async {
+    final state = Provider.of<AppState>(context, listen: false);
+    if (!state.isConnected) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Not connected to SSH.')));
+      return;
+    }
+    final raw = (p ?? _pathController.text).trim();
+    if (raw.isEmpty) return;
+    final resolved = state.sshService.resolvePath(raw);
+    var isDir = false;
+    try {
+      isDir = await state.sshService.isRemoteDirectory(resolved);
+    } catch (_) {}
+    if (!mounted) return;
+    if (isDir) {
+      _openDir(resolved);
+      return;
+    }
+    _setPath(raw);
+    final parent = _parentOf(resolved);
+    if (parent.isNotEmpty) state.setCurrentPath(parent);
+    _treeRoot ??= parent.isNotEmpty ? parent : null;
+    await _loadFile();
+  }
+
+  void _openDir(String dir) {
+    final state = Provider.of<AppState>(context, listen: false);
+    setState(() {
+      _treeRoot = dir;
+      _targetDir = dir;
+      _treeVisible = true;
+    });
+    // Show the folder in the path field unless a file is open there.
+    if (_contentController.text.isEmpty && _imageBytes == null) _setPath(dir);
+    state.setCurrentPath(dir);
+  }
+
+  /// Tree → file tapped: open it and get the tree out of the way.
+  void _openFromTree(String path) {
+    final state = Provider.of<AppState>(context, listen: false);
+    _setPath(path);
+    final parent = _parentOf(path);
+    if (parent.isNotEmpty) state.setCurrentPath(parent);
+    setState(() => _treeVisible = false);
+    _loadFile();
+  }
+
+  void _toggleTree() {
+    final state = Provider.of<AppState>(context, listen: false);
+    if (_treeRoot == null) {
+      final base = _openFile != null ? _parentOf(_openFile!) : state.currentPath;
+      _treeRoot = base.isNotEmpty ? base : state.sshService.homeDir;
+      _targetDir ??= _treeRoot;
+    }
+    setState(() => _treeVisible = !_treeVisible);
+  }
+
+  /// Where uploads go: the folder selected in the tree, else the tree root,
+  /// else the shared current directory.
+  String _uploadDir(AppState state) =>
+      _targetDir ?? _treeRoot ??
+      (state.currentPath.isNotEmpty ? state.currentPath : state.sshService.homeDir);
 
   Future<void> _saveFile() async {
     final state = Provider.of<AppState>(context, listen: false);
@@ -208,6 +292,10 @@ class _FileEditTabState extends State<FileEditTab> {
       _imageBytes = null;
       _imagePath = '';
       _lastKnownPath = '';
+      _openFile = null;
+      _treeRoot = null;
+      _targetDir = null;
+      _treeVisible = false;
       if (hadFile) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
@@ -233,91 +321,115 @@ class _FileEditTabState extends State<FileEditTab> {
   // ───────── Upload ─────────
 
   void _showUploadSheet() {
+    final state = Provider.of<AppState>(context, listen: false);
+    final dir = _uploadDir(state);
     showModalBottomSheet(
       context: context,
       builder: (ctx) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+              child: Row(children: [
+                const Icon(Icons.drive_folder_upload, size: 18, color: Colors.grey),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text('Upload to $dir',
+                      style: const TextStyle(fontSize: 12, color: Colors.grey),
+                      overflow: TextOverflow.ellipsis, maxLines: 2),
+                ),
+              ]),
+            ),
             ListTile(
-              leading: const Icon(Icons.insert_drive_file),
-              title: const Text('Upload File'),
-              onTap: () { Navigator.pop(ctx); _uploadFile(); },
+              leading: const Icon(Icons.file_copy_outlined),
+              title: const Text('Upload Files'),
+              subtitle: const Text('Pick one or more files'),
+              onTap: () { Navigator.pop(ctx); _uploadFiles(); },
             ),
             ListTile(
               leading: const Icon(Icons.folder_zip),
               title: const Text('Upload Folder'),
               onTap: () { Navigator.pop(ctx); _uploadFolder(); },
             ),
+            if (_treeRoot == null || !_treeVisible)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Text('Tip: open a folder and tap a sub-folder in the tree to upload there.',
+                    style: TextStyle(fontSize: 11, color: Colors.grey)),
+              ),
           ],
         ),
       ),
     );
   }
 
-  Future<void> _uploadFile() async {
+  Future<void> _uploadFiles() async {
     final state = Provider.of<AppState>(context, listen: false);
     if (!state.isConnected) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Not connected')));
       return;
     }
 
-    final result = await FilePicker.platform.pickFiles();
+    final result = await FilePicker.platform.pickFiles(allowMultiple: true);
     if (result == null || result.files.isEmpty || !mounted) return;
 
-    final localPath = result.files.first.path;
-    if (localPath == null) return;
+    final remoteDir = _uploadDir(state);
+    var files = [
+      for (final f in result.files)
+        if (f.path != null) (localPath: f.path!, name: f.name),
+    ];
+    if (files.isEmpty) return;
 
-    final fileName = result.files.first.name;
-    final remoteDir = state.currentPath.isNotEmpty ? state.currentPath : state.sshService.homeDir;
-    final remotePath = '$remoteDir/$fileName';
-
-    // Check if file already exists
-    final fileExists = await state.sshService.isRemoteFile(remotePath);
-
-    if (fileExists) {
-      final shouldOverwrite = await showDialog<bool>(
+    // One listing instead of a stat per file.
+    var existing = <String>{};
+    try {
+      existing = (await state.sshService.listDirEntries(remoteDir)).map((e) => e.name).toSet();
+    } catch (_) {}
+    if (!mounted) return;
+    final clashes = files.where((f) => existing.contains(f.name)).map((f) => f.name).toList();
+    if (clashes.isNotEmpty) {
+      final shown = clashes.take(6).join('\n');
+      final more = clashes.length > 6 ? '\n… and ${clashes.length - 6} more' : '';
+      final choice = await showDialog<String>(
         context: context,
         builder: (c) => AlertDialog(
-          title: const Text('File Exists'),
-          content: Text('File "$fileName" already exists. Overwrite it?'),
+          title: Text(clashes.length == 1 ? 'File exists' : '${clashes.length} files exist'),
+          content: Text('Already in $remoteDir:\n\n$shown$more'),
           actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(c, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(c, true),
-              child: const Text('Overwrite'),
-            ),
+            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+            if (clashes.length < files.length)
+              TextButton(onPressed: () => Navigator.pop(c, 'skip'), child: const Text('Skip existing')),
+            FilledButton(onPressed: () => Navigator.pop(c, 'overwrite'), child: const Text('Overwrite')),
           ],
         ),
       );
-
-      if (shouldOverwrite != true || !mounted) return;
+      if (choice == null || !mounted) return;
+      if (choice == 'skip') files = files.where((f) => !existing.contains(f.name)).toList();
     }
 
-    final notifier = ValueNotifier<double>(0.0);
     setState(() {
       _isUploading = true;
       _uploadProgress = 0.0;
     });
-
-    await state.sshService.uploadFile(localPath, remotePath, onProgress: (current, total) async {
-      if (total > 0) {
-        final progress = current / total;
-        if (mounted) {
-          setState(() => _uploadProgress = progress);
-          notifier.value = progress;
-        }
-      }
-    });
-
-    if (mounted) {
-      setState(() => _isUploading = false);
-      notifier.dispose();
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Uploaded to $remotePath')));
+    Map<String, String> failed;
+    try {
+      failed = await state.sshService.uploadFiles(files, remoteDir,
+          onProgress: (sent, total, _) {
+        if (mounted && total > 0) setState(() => _uploadProgress = sent / total);
+      });
+    } catch (e) {
+      failed = {for (final f in files) f.name: '$e'};
+    } finally {
+      if (mounted) setState(() => _isUploading = false);
     }
+    _treeKey.currentState?.refresh(remoteDir);
+    if (!mounted) return;
+    final ok = files.length - failed.length;
+    final msg = failed.isEmpty
+        ? (files.length == 1 ? 'Uploaded ${files.first.name} to $remoteDir' : 'Uploaded $ok files to $remoteDir')
+        : 'Uploaded $ok, failed ${failed.length}: ${failed.keys.take(3).join(', ')}${failed.length > 3 ? '…' : ''}';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   Future<void> _uploadFolder() async {
@@ -331,26 +443,26 @@ class _FileEditTabState extends State<FileEditTab> {
     if (dirPath == null || !mounted) return;
 
     final dirName = dirPath.split('/').last;
-    final remoteDir = state.currentPath.isNotEmpty ? state.currentPath : state.sshService.homeDir;
-
-    final notifier = ValueNotifier<String>('');
+    final remoteDir = _uploadDir(state);
 
     setState(() {
       _isUploading = true;
       _uploadProgress = 0.0;
     });
-
-    await state.sshService.uploadDirectory(dirPath, remoteDir, onProgress: (file, progress) {
-      if (mounted) {
-        notifier.value = file;
-        setState(() => _uploadProgress = progress);
-      }
-    });
-
+    String? error;
+    try {
+      await state.sshService.uploadDirectory(dirPath, remoteDir, onProgress: (file, progress) {
+        if (mounted) setState(() => _uploadProgress = progress);
+      });
+    } catch (e) {
+      error = '$e';
+    } finally {
+      if (mounted) setState(() => _isUploading = false);
+    }
+    _treeKey.currentState?.refresh(remoteDir);
     if (mounted) {
-      setState(() => _isUploading = false);
-      notifier.dispose();
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Uploaded $dirName/ to $remoteDir')));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(error == null ? 'Uploaded $dirName/ to $remoteDir' : 'Upload failed: $error')));
     }
   }
 
@@ -505,12 +617,19 @@ class _FileEditTabState extends State<FileEditTab> {
           const ConnectionButton(),
         ],
       ),
-      body: Padding(
+      body: LayoutBuilder(builder: (context, box) => _withTree(state, box, Padding(
         padding: const EdgeInsets.all(16.0),
         child: Column(
           children: [
             Row(
               children: [
+                IconButton(
+                  icon: Icon(_treeVisible ? Icons.menu_open : Icons.account_tree_outlined),
+                  tooltip: _treeVisible ? 'Hide folder tree' : 'Show folder tree',
+                  color: _treeVisible ? AppTheme.primaryBlue : null,
+                  onPressed: state.isConnected ? _toggleTree : null,
+                ),
+                const SizedBox(width: 4),
                 Expanded(
                   child: LayoutBuilder(
                     builder: (context, constraints) {
@@ -532,25 +651,21 @@ class _FileEditTabState extends State<FileEditTab> {
                             maxLines: 1,
                             style: _pathFocused ? style : style.copyWith(color: Colors.transparent),
                             decoration: InputDecoration(
-                              labelText: 'File Path (e.g. ~/config.json)',
+                              labelText: 'File or folder (e.g. ~/config.json)',
                               prefixIcon: IconButton(
                                 icon: const Icon(Icons.folder_open),
                                 onPressed: () async {
+                                  // Pick a file (opens it) or "Select Folder"
+                                  // (opens it in the tree — e.g. to upload there).
                                   final path = await showDialog<String>(
                                     context: context,
                                     builder: (c) => RemotePathPickerDialog(
-                                      initialPath: _pathController.text,
+                                      initialPath: _treeRoot ?? _pathController.text,
                                       foldersOnly: false,
+                                      showSelectDir: true,
                                     ),
                                   );
-                                  if (path != null) {
-                                    _setPath(path);
-                                    final parent = path.contains('/')
-                                        ? path.substring(0, path.lastIndexOf('/'))
-                                        : path;
-                                    if (parent.isNotEmpty) state.setCurrentPath(parent);
-                                    _loadFile();
-                                  }
+                                  if (path != null) _openPath(path);
                                 },
                               ),
                             ),
@@ -580,11 +695,11 @@ class _FileEditTabState extends State<FileEditTab> {
                 ),
                 const SizedBox(width: 16),
                 ElevatedButton.icon(
-                  onPressed: _isLoading ? null : _loadFile,
+                  onPressed: _isLoading ? null : () => _openPath(),
                   icon: _isLoading
                       ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
                       : const Icon(Icons.download_for_offline),
-                  label: const Text('Load'),
+                  label: const Text('Open'),
                 ),
               ],
             ),
@@ -616,7 +731,63 @@ class _FileEditTabState extends State<FileEditTab> {
             ),
           ],
         ),
+      ))),
+    );
+  }
+
+  /// Wide (≥700px): tree beside the editor. Narrow: tree slides over the
+  /// left of the editor with a scrim; tapping the scrim hides it. The tree
+  /// stays mounted while hidden so expanded folders are kept.
+  Widget _withTree(AppState state, BoxConstraints box, Widget main) {
+    final root = _treeRoot;
+    if (root == null || !state.isConnected) return main;
+    final wide = box.maxWidth >= 700;
+    final treeW = wide ? 300.0 : (box.maxWidth * 0.82).clamp(220.0, 340.0);
+    final tree = Offstage(
+      offstage: !_treeVisible,
+      child: Material(
+        elevation: wide ? 0 : 8,
+        color: Theme.of(context).scaffoldBackgroundColor,
+        child: SizedBox(
+          width: treeW,
+          child: RemoteDirTree(
+            key: _treeKey,
+            ssh: state.sshService,
+            rootPath: root,
+            targetDir: _targetDir,
+            openFile: _openFile,
+            onFileTap: _openFromTree,
+            onDirSelected: (d) => setState(() => _targetDir = d),
+            onRootChanged: (d) {
+              setState(() {
+                _treeRoot = d;
+                _targetDir = d;
+              });
+              if (_contentController.text.isEmpty && _imageBytes == null) _setPath(d);
+              state.setCurrentPath(d);
+            },
+            onClose: () => setState(() => _treeVisible = false),
+          ),
+        ),
       ),
     );
+    if (wide) {
+      return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        tree,
+        if (_treeVisible) const VerticalDivider(width: 1),
+        Expanded(child: main),
+      ]);
+    }
+    return Stack(children: [
+      main,
+      if (_treeVisible)
+        Positioned.fill(
+          child: GestureDetector(
+            onTap: () => setState(() => _treeVisible = false),
+            child: Container(color: Colors.black.withValues(alpha: 0.25)),
+          ),
+        ),
+      Positioned(left: 0, top: 0, bottom: 0, child: tree),
+    ]);
   }
 }

@@ -29,7 +29,8 @@ server_chat/              # Flutter app root (main codebase)
 │       ├── connection_button.dart   # AppBar SSH status icon → ConnectTab
 │       ├── theme_switch_button.dart # AppBar light/dark/system toggle (cycles, persisted)
 │       ├── special_keys_bar.dart    # Shared PTY key bar for PTY, Tmux, Shell PTY pages
-│       └── remote_path_picker.dart  # SFTP file browser dialog
+│       ├── remote_path_picker.dart  # SFTP file browser dialog
+│       └── remote_dir_tree.dart     # Lazy SFTP folder tree (Files tab left panel)
 ├── pubspec.yaml
 ├── stitch.json                    # Stitch project ID
 ├── next-prompt.md                 # Stitch loop baton (current page task)
@@ -106,6 +107,7 @@ All three content tabs share `AppState.currentPath`:
 - **Manual zoom strategy** (`_isZoomed`, `_toggleZoom`, `_refreshZoomState`): pane zoom is NOT applied automatically on entry/exit. Users tap a fullscreen icon in the AppBar to toggle `tmux resize-pane -Z` on the currently-focused pane. This avoids the dispose-vs-`_startSession` SSH races that historically caused alternation between zoomed/unzoomed across re-entries.
 - `_resolveActivePaneId()`: always queries tmux fresh via `display-message -p -t '$winTarget' '#{pane_id}'` so the zoom button targets the user's CURRENT focus, not the pane that was active when the page first loaded. No `widget.initialPaneId` fallback (it's gone).
 - `_loadWindowPaneData()` always overwrites `_activePaneId` from tmux's active pane (not `??=`), so focus changes inside tmux are picked up.
+- `_loadWindowPaneData()` must use `list-panes -s -t '=<session>'`: `-a` lists EVERY session and ignores `-t`, so with a second session (e.g. `agent-rc`) window indexes collide and zoom/copy target a window in the other session
 - `_startSession()`: after 600ms delay, optionally runs `tmux select-pane -t initialPaneIdToFocus` (one-shot, only if specified) then `_refreshZoomState()`. NO automatic zoom command.
 - `dispose()`: closes session ONLY — no tmux work, no fire-and-forget unzoom (which used to race with the next page's startup).
 - Landscape fullscreen: `SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky)`, AppBar hidden
@@ -127,7 +129,8 @@ All three content tabs share `AppState.currentPath`:
 - Each command is wrapped: `{ <user cmd>\n} 2>/dev/null; printf '\001E<id>\001'`. The `\x01E<seq>\x01` end-marker is rare in normal output and includes a per-command id so a stale tail can't be mistaken for the current marker.
 - Commands serialised via `_persistentLock` future-chain (one shell, one stdout — no concurrency).
 - 30s `pending.future.timeout` per command. On timeout or channel error, `_resetPersistent()` tears down the shell and the next call lazily reopens a fresh one.
-- Falls back to `executeCommandFast` automatically on any failure for THAT call. Cleanup wired into `disconnect()` and `_handleUnexpectedDisconnect()`.
+- Falls back to `executeCommandFast` automatically on any failure for THAT call.
+- **PATH**: plain `bash` (persistent + `executeCommandFast`) only gets sshd's minimal PATH, so both get `_pathFix` (appends `/opt/homebrew/bin:/usr/local/bin:~/.local/bin:~/bin`). Without it, on macOS/Homebrew or `~/.local/bin` tmux, zoom/copy sheet/scroll silently do nothing while the session list (login shell) still works Cleanup wired into `disconnect()` and `_handleUnexpectedDisconnect()`.
 
 ### Foreground Service (`lib/services/foreground_keepalive.dart`)
 - Wraps `flutter_foreground_task` to elevate the app's process priority while connected — without it, Android can kill the process when backgrounded under memory pressure or aggressive battery savers, causing silent disconnects mid-interaction.
@@ -177,6 +180,7 @@ All three content tabs share `AppState.currentPath`:
 
 ### SSH Service (`ssh_service.dart`)
 - Keepalive: protocol-level (`keepAliveInterval: 20s`) only. Secondary `Timer.periodic(30s)` checks `isConnected` locally — does NOT open SSH channels (avoids channel slot exhaustion).
+- **SFTP**: one shared `SftpClient` per connection (`_getSftp()`, reset on disconnect). `_client.sftp()` opens a new channel each call and dartssh2's `SftpClient.close()` doesn't close it, so per-call clients leaked channels until MaxSessions
 - Home dir cached at connect via `executeCommandFast('echo $HOME')` — NOT `_client!.run()`. `run()` has a dartssh2 bug where it does not close the SSH channel after completion, leaving a slot permanently occupied. `executeCommandFast` properly awaits channel close via stream `onDone`.
 - `resolvePath()` expands `~` to actual home dir (cached after connect)
 - `startInteractiveShell({termType, width, height})` — PTY shell for PTY tab, Tmux, and InteractiveShellPage
@@ -206,6 +210,9 @@ All three content tabs share `AppState.currentPath`:
 
 ### Files Tab (`file_edit_tab.dart`)
 - SFTP-based open/save of remote files; path field auto-syncs with `AppState.currentPath` when no file is open
+- **Open** (button / folder picker with "Select Folder"): `_openPath` stats the path — a folder opens in the tree (`_openDir`: sets `_treeRoot`, `_targetDir`, currentPath), a file opens in the editor
+- **Folder tree** (`RemoteDirTree`, `lib/widgets/remote_dir_tree.dart`): lazy per-folder `SSHService.listDirEntries` (symlinks resolved, dirs first), go-up / hidden / refresh / hide header. Tap folder = expand + select as upload target (`_targetDir`); tap file = open it and auto-hide the tree. Toggle icon left of the path field brings it back (`_toggleTree`, roots at the open file's folder or currentPath if none). ≥700px wide: side-by-side; narrower: slides over the editor with a scrim. Kept mounted via `Offstage` so expansion survives hide/show; cleared on server switch
+- **Upload**: target = `_targetDir` ?? `_treeRoot` ?? currentPath (shown in the sheet). "Upload Files" = `pickFiles(allowMultiple: true)` → one listing for name clashes → Overwrite / Skip existing / Cancel → `SSHService.uploadFiles` (one SFTP session, overall byte progress, per-file failures reported). Tree folder refreshed afterwards
 - **Download path resolution**: checks `/storage/emulated/0/Download` first (Android public Downloads, visible to other apps); falls back to `getDownloadsDirectory()` then `getApplicationDocumentsDirectory()`. The platform-default path returns the app-private sandbox on Android which is invisible to file managers, so the public path is preferred.
 
 ### Interactive Shell Page (`interactive_shell_page.dart`)
