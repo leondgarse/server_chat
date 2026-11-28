@@ -9,7 +9,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../services/ssh_service.dart';
 import '../services/foreground_keepalive.dart';
 
-class AppState extends ChangeNotifier {
+class AppState extends ChangeNotifier with WidgetsBindingObserver {
   final SSHService sshService = SSHService();
 
   static const _batteryChannel = MethodChannel('com.mobilecoder.server_chat/battery');
@@ -17,6 +17,14 @@ class AppState extends ChangeNotifier {
   AppState() {
     sshService.onDisconnected = _onUnexpectedDisconnect;
     _loadThemeMode();
+    WidgetsBinding.instance.addObserver(this);
+    refreshBatteryState();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Back from system settings (or just reopened): re-check the battery state.
+    if (state == AppLifecycleState.resumed) refreshBatteryState();
   }
 
   // ── Theme ──────────────────────────────────────────────────────────────────
@@ -101,6 +109,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _doAutoReconnect() async {
+    debugPrint('AppState: auto-reconnect attempt $_reconnectAttempts at ${DateTime.now().toIso8601String()}');
     if (isConnected || isConnecting) {
       _reconnectAttempts = 0;
       return;
@@ -123,16 +132,44 @@ class AppState extends ChangeNotifier {
 
   // ── Battery optimization ───────────────────────────────────────────────────
 
-  /// Prompt Android to exempt this app from battery optimization.
-  /// No-op on non-Android platforms.
-  Future<void> requestBatteryOptimizationExemption() async {
+  // The foreground service keeps the process alive, but OEM battery savers
+  // (ColorOS, MIUI…) can still freeze it with the screen off. The direct
+  // "ignore battery optimizations" dialog needs a permission Play restricts,
+  // so we only show a hint (Connect tab) that opens the app's settings page.
+
+  /// True on Android while the system still battery-optimizes this app and
+  /// the user hasn't dismissed the hint.
+  bool get showBatteryHint => _batteryOptimized && !_batteryHintDismissed;
+  bool _batteryOptimized = false;
+  bool _batteryHintDismissed = false;
+
+  Future<void> refreshBatteryState() async {
     if (!Platform.isAndroid) return;
     try {
       final exempt = await _batteryChannel
-          .invokeMethod<bool>('isIgnoringBatteryOptimizations') ?? false;
-      if (!exempt) {
-        await _batteryChannel.invokeMethod('requestIgnoreBatteryOptimizations');
-      }
+              .invokeMethod<bool>('isIgnoringBatteryOptimizations') ?? false;
+      final prefs = await SharedPreferences.getInstance();
+      final dismissed = prefs.getBool('battery_hint_dismissed') ?? false;
+      if (exempt == !_batteryOptimized && dismissed == _batteryHintDismissed) return;
+      _batteryOptimized = !exempt;
+      _batteryHintDismissed = dismissed;
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  /// Open this app's system settings (Battery → Unrestricted /
+  /// Allow background activity).
+  Future<void> openAppSettings() async {
+    if (!Platform.isAndroid) return;
+    try { await _batteryChannel.invokeMethod('openAppSettings'); } catch (_) {}
+  }
+
+  Future<void> dismissBatteryHint() async {
+    _batteryHintDismissed = true;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('battery_hint_dismissed', true);
     } catch (_) {}
   }
 
@@ -212,8 +249,6 @@ class AppState extends ChangeNotifier {
         _currentPath = sshService.homeDir;
         _reconnectAttempts = 0;
         try { await WakelockPlus.enable(); } catch (_) {}
-        // Ask Android to stop killing this process when backgrounded.
-        requestBatteryOptimizationExemption();
         // Start the foreground service so the OS keeps our process alive
         // (and the SSH socket open) even when the app is backgrounded.
         ForegroundKeepalive.start(host: host, username: username);
@@ -269,6 +304,7 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _reconnectTimer?.cancel();
     super.dispose();
   }

@@ -53,6 +53,11 @@ android {
     }
 
     buildTypes {
+        // Debug builds install next to the Play version (different signing
+        // key, so they can't replace it): com.mobilecoder.server_chat.dev
+        debug {
+            applicationIdSuffix = ".dev"
+        }
         release {
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")

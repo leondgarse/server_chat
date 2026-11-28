@@ -2,12 +2,11 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Keep CPU alive for SSH keepalive timer when screen is off -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- Allow requesting battery optimization exemption via system dialog -->
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <!-- Foreground service for persistent SSH notification while connected -->
+    <!-- Foreground service for persistent SSH notification while connected.
+         specialUse (not dataSync): Android 15+ stops dataSync services after
+         6h per 24h, which would drop long SSH/tmux sessions. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- Show the persistent foreground notification on Android 13+ -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
@@ -45,12 +44,17 @@
             android:name="flutterEmbedding"
             android:value="2" />
 
-        <!-- flutter_foreground_task service. dataSync is the closest semantic
-             match for "keep an SSH session alive in the background". -->
+        <!-- flutter_foreground_task service: keeps the user's open SSH
+             connection (shell / tmux / port tunnels) alive while backgrounded.
+             The subtype text is what Play / the system show as the reason. -->
         <service
             android:name="com.pravera.flutter_foreground_task.service.ForegroundService"
-            android:foregroundServiceType="dataSync"
-            android:exported="false" />
+            android:foregroundServiceType="specialUse"
+            android:exported="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps a user-initiated SSH remote terminal session (and its port tunnels) connected while the app is in the background or the screen is off; runs only while connected and stops on disconnect." />
+        </service>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

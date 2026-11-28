@@ -56,6 +56,14 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
   bool _exited = false;
   /// AppState.connectionId the current shell belongs to.
   int? _sessionConnId;
+  // Last directory the shell reported (title "user@host: dir" from the usual
+  // bash prompt, or OSC 7), so a new shell after a dropped connection starts
+  // where the old one was. Tied to the server it came from.
+  String? _shellCwd;
+  String? _shellCwdServer;
+  /// "user@host" of the first title seen in this shell — later titles from
+  /// e.g. a nested ssh or a full-screen app are ignored.
+  String? _titleOwner;
   int _lastCols = 80;
   int _lastRows = 24;
 
@@ -117,6 +125,34 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
       _lastRows = h;
       _session?.resizeTerminal(w, h);
     };
+    _terminal.onTitleChange = _onTitle;
+    _terminal.onPrivateOSC = _onOsc;
+  }
+
+  static final _titleRe = RegExp(r'^([^@\s:]+@[^:\s]+):\s*(.+)$');
+
+  void _onTitle(String title) {
+    final m = _titleRe.firstMatch(title.trim());
+    if (m == null) return;
+    _titleOwner ??= m.group(1);
+    if (m.group(1) != _titleOwner) return;
+    var dir = m.group(2)!.trim();
+    if (dir == '~' || dir.startsWith('~/')) {
+      final home = context.read<AppState>().sshService.homeDir;
+      dir = home + dir.substring(1);
+    }
+    if (dir.startsWith('/')) _rememberCwd(dir);
+  }
+
+  void _onOsc(String code, List<String> args) {
+    if (code != '7' || args.isEmpty) return;
+    final uri = Uri.tryParse(args.join(';'));
+    if (uri != null && uri.path.startsWith('/')) _rememberCwd(Uri.decodeComponent(uri.path));
+  }
+
+  void _rememberCwd(String dir) {
+    _shellCwd = dir;
+    _shellCwdServer = context.read<AppState>().sshService.serverKey;
   }
 
   void _trackInput(String data) {
@@ -239,9 +275,18 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
         }
       });
 
-      final path = state.currentPath;
+      // Same server as the last shell (dropped connection / exited shell):
+      // go back to where it was; otherwise the shared current directory.
+      final last = _shellCwd != null && state.sshService.isSameServerAs(_shellCwdServer)
+          ? _shellCwd
+          : null;
+      _titleOwner = null;
+      final path = last ?? state.currentPath;
       if (path.isNotEmpty) {
-        session.stdin.add(utf8.encode('cd "$path"\n'));
+        final q = path.replaceAll('"', r'\"');
+        session.stdin.add(utf8.encode(last != null
+            ? 'cd "$q" 2>/dev/null || cd "${state.currentPath}"\n'
+            : 'cd "$q"\n'));
       }
 
       if (mounted) setState(() => _isRunning = true);

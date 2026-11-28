@@ -146,10 +146,14 @@ class SSHService {
       // Detect unexpected drops (network loss, server restart, keepalive timeout).
       // Only react if this client is still the current one (not replaced).
       final client = _client!;
-      void onDone() {
+      final connectedAt = DateTime.now();
+      void onDone([Object? err]) {
+        debugPrint('SSHService: client done at ${DateTime.now().toIso8601String()} '
+            'after ${DateTime.now().difference(connectedAt).inSeconds}s '
+            'current=${identical(_client, client)} err=$err');
         if (identical(_client, client)) _handleUnexpectedDisconnect();
       }
-      client.done.then((_) => onDone()).catchError((_) => onDone());
+      client.done.then((_) => onDone()).catchError((Object e) => onDone(e));
 
       // Secondary timer: detects dead connections by checking isConnected.
       // We do NOT open a new SSH channel here — the protocol-level keepAliveInterval
@@ -157,6 +161,7 @@ class SSHService {
       _keepAliveTimer?.cancel();
       _keepAliveTimer = Timer.periodic(const Duration(seconds: 30), (_) {
         if (!isConnected) {
+          debugPrint('SSHService: 30s check found client closed at ${DateTime.now().toIso8601String()}');
           _handleUnexpectedDisconnect();
         }
       });

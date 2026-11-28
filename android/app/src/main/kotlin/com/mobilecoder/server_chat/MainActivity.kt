@@ -20,15 +20,16 @@ class MainActivity : FlutterActivity() {
                         val pm = getSystemService(POWER_SERVICE) as PowerManager
                         result.success(pm.isIgnoringBatteryOptimizations(packageName))
                     }
-                    "requestIgnoreBatteryOptimizations" -> {
-                        val pm = getSystemService(POWER_SERVICE) as PowerManager
-                        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                            val intent = Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:$packageName")
-                            )
-                            startActivity(intent)
-                        }
+                    // Opens this app's system settings page (no special
+                    // permission needed, unlike the direct exemption dialog
+                    // which Play restricts). Battery → "Unrestricted" on stock
+                    // Android, "Allow background activity" on ColorOS/MIUI.
+                    "openAppSettings" -> {
+                        val intent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(intent)
                         result.success(null)
                     }
                     else -> result.notImplemented()

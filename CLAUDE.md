@@ -139,7 +139,10 @@ All three content tabs share `AppState.currentPath`:
 - `ForegroundKeepalive.stop()`: stops the service; safe if it was never started.
 - Wired into `AppState.connect` (start), `AppState.disconnect` (stop), and `AppState._scheduleReconnect` (stop after `_maxReconnectAttempts` give up).
 - `_NoopTaskHandler`: the service does no actual work — it exists purely to keep the process alive. Required `@pragma('vm:entry-point')` top-level entrypoint.
-- AndroidManifest declares `FOREGROUND_SERVICE_DATA_SYNC` permission (closest semantic match for "keep an SSH session alive") and `<service android:foregroundServiceType="dataSync">`.
+- AndroidManifest: `FOREGROUND_SERVICE_SPECIAL_USE` + `<service android:foregroundServiceType="specialUse">` with a `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` reason (Play Console needs a matching declaration). NOT `dataSync`: on Android 15+ (targetSdk 35+) dataSync services are stopped after 6h per 24h. The plugin uses the manifest type when `startService` gets no `serviceTypes`
+- Main remaining purpose: local port tunnels used from other apps (phone browser → `localhost:<port>`) while TermiConnect is in the background
+- **ColorOS / OEM freezer**: verified on a OnePlus (ColorOS, Android 16) — `OplusHansManager` freezes the process ~10s after screen-off (`freeze uid … scene: LcdOff`) despite the foreground service; keepalives stop and a GCP-fronted server dropped the idle TCP after ~10 min (`Software caused connection abort`). Only "Allow background activity" (App info → Battery) prevents it
+- **Battery hint** (Connect tab, orange card): shown while `PowerManager.isIgnoringBatteryOptimizations` is false (`AppState.showBatteryHint`, re-checked on app resume via `WidgetsBindingObserver`); "Open settings" → native `openAppSettings` (`ACTION_APPLICATION_DETAILS_SETTINGS`); dismiss persisted as `battery_hint_dismissed`. `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (direct exemption dialog) was removed — Play restricts it
 
 ### Special Keys Bar (shared widget)
 `lib/widgets/special_keys_bar.dart` — used by `PtyTab`, `TmuxSessionPage`, and `InteractiveShellPage`.
@@ -203,6 +206,7 @@ All three content tabs share `AppState.currentPath`:
 - Persistent full-screen xterm shell in the bottom nav; survives tab switches via `AutomaticKeepAliveClientMixin`
 - `_startSession()` uses both `_isRunning` AND `_starting` (set synchronously before the first `await`) to prevent concurrent calls during the multi-rebuild connect cycle
 - Auto-starts when `state.isConnected && !_isRunning && !_exited` in `build()` via `addPostFrameCallback`
+- **Folder restore**: `_onTitle` (bash prompt title `user@host: dir`, `~` expanded; only the first-seen `user@host` is trusted so nested ssh / apps don't count) and `_onOsc` (OSC 7) keep `_shellCwd` + `_shellCwdServer`. A new shell on the same server (auto-reconnect after a drop, or ↻ after `exit`) starts with `cd "<last dir>" 2>/dev/null || cd "<currentPath>"`
 - `runCommand(String cmd)` — public method (called via GlobalKey or directly) to send a command to the running session
 - **Command suggestions**: `_trackInput(data)` intercepts `_terminal.onOutput` to maintain `_inputBuffer` (handles printable chars, backspace, Enter/Ctrl-C/Escape). After 300ms debounce, `_fetchSuggestions(prefix)` runs `grep -F '<prefix>' ~/.bash_history` via `executeCommandFast` (separate SSH channel, not the PTY). Results shown in `_SuggestionBar` — a 36px horizontal chip row between the terminal and `SpecialKeysBar`. Tapping a chip calls `_applySuggestion`: sends backspaces to clear the current input, then types the full command.
 - **Copy/paste**: `_copySelection()` reads `_terminalController.selection` (xterm `BufferRange`), calls `_terminal.buffer.getText(selection)`, copies to system clipboard, clears selection. A `ListenableBuilder` on `_terminalController` shows a floating Copy/Deselect overlay whenever the user has long-pressed a word in the terminal. `_pasteFromClipboard()` reads `Clipboard.getData('text/plain')` and writes to `_session.stdin`. A `_PasteBar` (always-visible) sits above the suggestion bar.
@@ -223,6 +227,8 @@ All three content tabs share `AppState.currentPath`:
 - `_sendKey(String)` + `_sendModified(...)` translate `SpecialKeysBar` key names to raw byte sequences
 
 ## Build & Run
+
+- Debug builds use applicationId `com.mobilecoder.server_chat.dev` (`applicationIdSuffix` in `build.gradle.kts`) so they install next to the Play version (different signing key). ColorOS needs the on-phone confirmation for `adb install` (else `Failure [-99]`)
 
 ```bash
 flutter pub get

@@ -651,6 +651,39 @@ class _ConnectTabState extends State<ConnectTab> {
                   ),
                 ]),
               ),
+              if (state.showBatteryHint) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                  decoration: BoxDecoration(
+                    color: Colors.orange.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.orange.withValues(alpha: 0.35)),
+                  ),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    const Row(children: [
+                      Icon(Icons.battery_alert, color: Colors.orange, size: 20),
+                      SizedBox(width: 8),
+                      Expanded(child: Text('Keep tunnels working in the background',
+                          style: TextStyle(fontWeight: FontWeight.w600))),
+                    ]),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Battery optimization can pause the app when you switch away or the '
+                      'screen is off — local port tunnels then stop and the connection may drop. '
+                      'In App info → Battery, choose "Unrestricted" (or "Allow background activity").',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                      TextButton(onPressed: state.dismissBatteryHint, child: const Text('Dismiss')),
+                      FilledButton.tonal(
+                        onPressed: state.openAppSettings,
+                        child: const Text('Open settings'),
+                      ),
+                    ]),
+                  ]),
+                ),
+              ],
               const SizedBox(height: 24),
             ],
 
