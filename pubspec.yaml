@@ -48,6 +48,7 @@ dependencies:
       url: https://github.com/TerminalStudio/xterm.dart
       ref: d35ba2cc72d0b89b0fd19af69d57df2c02f26a16
   flutter_foreground_task: ^9.2.2
+  package_info_plus: ^9.0.1
 
 dev_dependencies:
   flutter_test:

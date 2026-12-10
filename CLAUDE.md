@@ -197,7 +197,7 @@ All three content tabs share `AppState.currentPath`:
 - Profiles stored in SharedPreferences key `ssh_profiles` as JSON map
 - Last-used connection and profiles stored in `getApplicationDocumentsDirectory()/ssh_config.json` AND mirrored to `/storage/emulated/0/Download/server_chat_servers.json` (Android) / `~/.config/server_chat/server_chat_servers.json` (Linux) so server profiles survive app uninstall/reinstall
 - `AndroidManifest.xml` sets `android:hasFragileUserData="true"` and `android:allowBackup="true"` so Android prompts to keep app data when uninstalling
-- AppBar: title is `Flexible` + ellipsis; Backup (`_exportServers`) and Restore (`_importServers`, with `FilePicker` fallback for Android Scoped Storage after UID changes) live in one ⋮ `PopupMenuButton` so they don't overlap the title on narrow phones
+- AppBar: title is `Flexible` + ellipsis; Backup (`_exportServers`), Restore (`_importServers`, with `FilePicker` fallback for Android Scoped Storage after UID changes) and About (`_showAbout`: `showAboutDialog` with `package_info_plus` version + build number, licences page) live in one ⋮ `PopupMenuButton` so they don't overlap the title on narrow phones
 - Saved-connection cards: tap = load into form (sets `_selectedProfile`), link icon = connect, swipe left (`_SwipeToReveal`, one open at a time via `_swipedProfile`) = red Delete button → confirm dialog. No bottom Delete button
 - Bottom buttons: with a profile loaded, **Update "name"** (`_updateSelectedProfile`) overwrites it directly (e.g. after editing only tunnels) + **Save as…** (name dialog); otherwise just **Save**
 - Tunnel rows: `List<_TunnelRow>` (each has `local`/`remote` TextEditingController); serialised by `_tunnelsString` getter
@@ -229,6 +229,15 @@ All three content tabs share `AppState.currentPath`:
 ## Build & Run
 
 - Debug builds use applicationId `com.mobilecoder.server_chat.dev` (`applicationIdSuffix` in `build.gradle.kts`) so they install next to the Play version (different signing key). ColorOS needs the on-phone confirmation for `adb install` (else `Failure [-99]`)
+
+- **Flutter 3.41.4 (Dart 3.11.1)** — pinned in CI. dartssh2 2.13.0 does not compile on Flutter ≥3.47 (Dart 3.13 type promotion), and a newer Flutter rewrites SDK-pinned entries in `pubspec.lock`
+- `xterm` comes from upstream `TerminalStudio/xterm.dart` pinned at `d35ba2cc` (the `termius/xterm.dart` fork was deleted; its HEAD was that commit)
+- Release signing: `android/key.properties` (git-ignored, `storeFile=../../keys/upload-keystore.jks`); a release build without the keystore fails instead of debug-signing
+
+### Google Play publishing (`.github/workflows/publish.yml`)
+- Push a `vX.Y.Z` tag → builds the signed AAB and uploads to the **internal** track (promote to production by hand in Play Console). Manual run (`gh workflow run publish.yml --ref <branch>`) takes the version from `pubspec.yaml`
+- versionName = `X.Y.Z`, versionCode = `X*10000 + Y*100 + Z` (minor/patch ≤ 99); never reuse a version — Play rejects a used versionCode
+- Secrets: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`, `KEY_ALIAS` (`upload`), `PLAY_SERVICE_ACCOUNT_JSON` (service account `play-publisher@server-chat-517305`, key in git-ignored `keys/`)
 
 ```bash
 flutter pub get

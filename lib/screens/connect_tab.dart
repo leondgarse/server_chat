@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:path_provider/path_provider.dart';
@@ -251,6 +252,17 @@ class _ConnectTabState extends State<ConnectTab> {
       await prefs.setString('ssh_profiles', jsonEncode(_profiles));
     } catch (_) {}
     await _syncExternalBackup();
+  }
+
+  Future<void> _showAbout() async {
+    final info = await PackageInfo.fromPlatform();
+    if (!mounted) return;
+    showAboutDialog(
+      context: context,
+      applicationName: 'TermiConnect',
+      applicationVersion: 'Version ${info.version} (${info.buildNumber})',
+      applicationIcon: const Icon(Icons.terminal, color: Color(0xFF0D33F2)),
+    );
   }
 
   Future<void> _exportServers() async {
@@ -587,8 +599,12 @@ class _ConnectTabState extends State<ConnectTab> {
         actions: [
           const ThemeSwitchButton(),
           PopupMenuButton<String>(
-            tooltip: 'Backup / restore',
-            onSelected: (v) => v == 'backup' ? _exportServers() : _importServers(),
+            tooltip: 'More',
+            onSelected: (v) => switch (v) {
+              'backup' => _exportServers(),
+              'restore' => _importServers(),
+              _ => _showAbout(),
+            },
             itemBuilder: (_) => const [
               PopupMenuItem(
                 value: 'backup',
@@ -605,6 +621,15 @@ class _ConnectTabState extends State<ConnectTab> {
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.download_outlined),
                   title: Text('Restore servers'),
+                ),
+              ),
+              PopupMenuDivider(),
+              PopupMenuItem(
+                value: 'about',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.info_outline),
+                  title: Text('About'),
                 ),
               ),
             ],
