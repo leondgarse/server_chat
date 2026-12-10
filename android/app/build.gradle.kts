@@ -58,13 +58,26 @@ android {
         debug {
             applicationIdSuffix = ".dev"
         }
+        // No debug-key fallback: Play rejects a debug-signed bundle with a
+        // confusing error, so a release build without the upload key fails.
         release {
-            signingConfig = if (hasReleaseKeystore) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
             }
         }
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val releaseTask = allTasks.any {
+        it.project == project && it.name.contains("Release") &&
+            (it.name.startsWith("bundle") || it.name.startsWith("assemble"))
+    }
+    if (releaseTask && !hasReleaseKeystore) {
+        throw GradleException(
+            "Release build needs the upload key: android/key.properties " +
+                "storeFile=${keyProperties["storeFile"]} was not found"
+        )
     }
 }
 

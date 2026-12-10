@@ -41,9 +41,12 @@ dependencies:
   path_provider: ^2.1.5
   wakelock_plus: ^1.4.0
   file_picker: ^8.0.0
+  # The termius/xterm.dart fork was deleted; its HEAD was upstream's
+  # d35ba2cc, so pin that commit upstream.
   xterm:
     git:
-      url: https://github.com/termius/xterm.dart
+      url: https://github.com/TerminalStudio/xterm.dart
+      ref: d35ba2cc72d0b89b0fd19af69d57df2c02f26a16
   flutter_foreground_task: ^9.2.2
 
 dev_dependencies:

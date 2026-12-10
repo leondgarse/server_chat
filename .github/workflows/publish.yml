@@ -3,8 +3,12 @@ name: Publish to Google Play
 on:
   push:
     tags:
-      - 'v*'          # trigger on version tags: v1.0.1, v1.2.0, etc.
-  workflow_dispatch:  # allow manual trigger from GitHub UI
+      - 'v*'          # trigger on version tags: v1.0.3, v1.2.0, etc.
+  workflow_dispatch:  # manual run: version comes from pubspec.yaml
+
+concurrency:
+  group: play-publish
+  cancel-in-progress: false
 
 jobs:
   build-and-publish:
@@ -13,6 +17,28 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # versionName = X.Y.Z (from the tag, or pubspec.yaml on a manual run)
+      # versionCode = X*10000 + Y*100 + Z, e.g. 1.0.3 -> 10003
+      - name: Derive version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            name="${GITHUB_REF_NAME#v}"
+          else
+            name="$(grep -E '^version:' pubspec.yaml | sed -E 's/version:[[:space:]]*//; s/\+.*//')"
+          fi
+          if [[ ! "$name" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Version '$name' is not X.Y.Z"; exit 1
+          fi
+          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+          if (( 10#$minor > 99 || 10#$patch > 99 )); then
+            echo "::error::minor and patch must be <= 99 (got $name)"; exit 1
+          fi
+          code=$(( 10#$major * 10000 + 10#$minor * 100 + 10#$patch ))
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Building $name ($code)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -23,13 +49,13 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.x'
+          flutter-version: '3.47.9'
           channel: stable
           cache: true
 
       - name: Restore keystore
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > $HOME/upload-keystore.jks
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$HOME/upload-keystore.jks"
 
       - name: Create key.properties
         run: |
@@ -44,7 +70,10 @@ jobs:
         run: flutter pub get
 
       - name: Build App Bundle
-        run: flutter build appbundle --release
+        run: |
+          flutter build appbundle --release \
+            --build-name=${{ steps.version.outputs.name }} \
+            --build-number=${{ steps.version.outputs.code }}
 
       - name: Upload to Google Play (internal track)
         uses: r0adkll/upload-google-play@v1
@@ -54,3 +83,10 @@ jobs:
           releaseFiles: build/app/outputs/bundle/release/app-release.aab
           track: internal
           status: completed
+
+      - name: Keep the bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-${{ steps.version.outputs.name }}
+          path: build/app/outputs/bundle/release/app-release.aab
+          retention-days: 30
