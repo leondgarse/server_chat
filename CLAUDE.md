@@ -235,7 +235,7 @@ All three content tabs share `AppState.currentPath`:
 - Release signing: `android/key.properties` (git-ignored, `storeFile=../../keys/upload-keystore.jks`); a release build without the keystore fails instead of debug-signing
 
 ### Google Play publishing (`.github/workflows/publish.yml`)
-- Push a `vX.Y.Z` tag → builds the signed AAB and uploads to the **internal** track (promote to production by hand in Play Console). Manual run (`gh workflow run publish.yml --ref <branch>`) takes the version from `pubspec.yaml`
+- Push a `vX.Y.Z` tag → builds the signed AAB and uploads to the **internal** track (promote to production by hand in Play Console). Manual run (`gh workflow run publish.yml --ref <branch>`) takes the version from `pubspec.yaml`; add `-f publish=false` to build (AAB kept as a run artifact) without uploading — use it to test workflow changes, since a manual upload of an already-used version is rejected
 - versionName = `X.Y.Z`, versionCode = `X*10000 + Y*100 + Z` (minor/patch ≤ 99); never reuse a version — Play rejects a used versionCode
 - Secrets: `KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`, `KEY_ALIAS` (`upload`), `PLAY_SERVICE_ACCOUNT_JSON` (service account `play-publisher@server-chat-517305`, key in git-ignored `keys/`)
 
