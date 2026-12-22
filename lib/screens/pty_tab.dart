@@ -10,6 +10,7 @@ import '../utils/theme.dart';
 import '../widgets/connection_button.dart';
 import '../widgets/theme_switch_button.dart';
 import '../widgets/special_keys_bar.dart';
+import '../widgets/terminal_link_tap.dart';
 
 // Light terminal theme matching the app's light background colours.
 const _lightTerminalTheme = TerminalTheme(
@@ -465,16 +466,21 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
                           _pointerDownY = null;
                           if (_isDragging) setState(() => _isDragging = false);
                         },
-                        child: TerminalView(
-                          _terminal,
-                          key: _terminalViewKey,
+                        child: TerminalLinkTap(
+                          terminal: _terminal,
                           controller: _terminalController,
-                          scrollController: _scrollController,
-                          theme: isDark ? TerminalThemes.defaultTheme : _lightTerminalTheme,
-                          textStyle: const TerminalStyle(fontSize: 13),
-                          padding: const EdgeInsets.all(4),
-                          // Suppress soft keyboard pop-up while scrolled up viewing history or dragging.
-                          hardwareKeyboardOnly: _isScrolledUp || _isDragging,
+                          viewKey: _terminalViewKey,
+                          child: TerminalView(
+                            _terminal,
+                            key: _terminalViewKey,
+                            controller: _terminalController,
+                            scrollController: _scrollController,
+                            theme: isDark ? TerminalThemes.defaultTheme : _lightTerminalTheme,
+                            textStyle: const TerminalStyle(fontSize: 13),
+                            padding: const EdgeInsets.all(4),
+                            // Suppress soft keyboard pop-up while scrolled up viewing history or dragging.
+                            hardwareKeyboardOnly: _isScrolledUp || _isDragging,
+                          ),
                         ),
                       ),
                       // Scrollback indicator: tap to jump back to bottom and re-enable keyboard input.

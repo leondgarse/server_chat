@@ -9,6 +9,7 @@ import '../models/app_state.dart';
 import '../services/agent_chat_service.dart';
 import '../utils/theme.dart';
 import '../widgets/connection_button.dart';
+import '../widgets/link_sheet.dart';
 import '../widgets/theme_switch_button.dart';
 import 'tmux_tab.dart';
 
@@ -507,7 +508,7 @@ class _ChatTabState extends State<ChatTab>
           data: text,
           selectable: true,
           onTapLink: (_, href, _) {
-            if (href != null) _copy(href, 'Link copied');
+            if (href != null) showLinkSheet(context, href);
           },
           // Never fetch images named in a reply.
           imageBuilder: (uri, title, alt) => Text('[image: ${alt ?? uri}]'),

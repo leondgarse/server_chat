@@ -30,6 +30,7 @@ server_chat/              # Flutter app root (main codebase)
 │       ├── connection_button.dart   # AppBar SSH status icon → ConnectTab
 │       ├── theme_switch_button.dart # AppBar light/dark/system toggle (cycles, persisted)
 │       ├── special_keys_bar.dart    # Shared PTY key bar for PTY and Tmux pages
+│       ├── terminal_link_tap.dart   # Tap a URL in PTY / Tmux → link_sheet.dart (Open / Copy)
 │       ├── remote_path_picker.dart  # SFTP file browser dialog
 │       └── remote_dir_tree.dart     # Lazy SFTP folder tree (Files tab left panel)
 ├── pubspec.yaml
@@ -71,6 +72,10 @@ server_chat/              # Flutter app root (main codebase)
 - ConnectTab is NOT in the nav — accessed via ConnectionButton in every AppBar
 - `_tryAutoConnect()` in `initState` reads `ssh_config.json` and connects automatically, including restoring local port tunnels
 - **CRITICAL**: PtyTab uses a `_starting` bool (set synchronously before `await`) in addition to `_isRunning` to prevent multiple concurrent `startInteractiveShell()` calls during the connect/rebuild cycle. Without this, multiple shell channels open simultaneously, exhausting the server's SSH channel limit and causing `SSHChannelOpenError(2)` in other tabs.
+
+### Links
+- `TerminalLinkTap` wraps the PTY and Tmux `TerminalView`s and works on raw pointers: the pinned xterm accepts `onTapUp` but never calls it. `urlAt()` (`lib/utils/terminal_links.dart`) rejoins URLs broken over rows, including ones broken with real newlines (Claude's login URL, tmux), and stays inside the tapped tmux pane
+- A link never opens from the tap itself: `showLinkSheet` shows the full URL with Open / Copy (also used for Chat links)
 
 ### Shared Current Directory
 The Files and Agent tabs share `AppState.currentPath`:

@@ -12,6 +12,7 @@ import '../models/app_state.dart';
 import '../utils/theme.dart';
 import '../widgets/connection_button.dart';
 import '../widgets/special_keys_bar.dart';
+import '../widgets/terminal_link_tap.dart';
 import '../widgets/theme_switch_button.dart';
 import 'connect_tab.dart';
 
@@ -871,6 +872,7 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
   DateTime _appScrollAt = DateTime(0);
   int _appScrollW = 80, _appScrollH = 24;
   int _appWheelAccum = 0;
+  final GlobalKey<TerminalViewState> _terminalViewKey = GlobalKey<TerminalViewState>();
   final GlobalKey _terminalKey = GlobalKey(); // for hit-testing pane at touch pos
   Timer? _longPressTimer; // long-press → enter copy mode
   // Manual pane zoom state — read from tmux on entry/refresh, toggled by AppBar btn.
@@ -1460,15 +1462,21 @@ class _TmuxSessionPageState extends State<TmuxSessionPage> {
         child: Container(
           key: _terminalKey,
           color: isDark ? Colors.black : const Color(0xFFf5f6f8),
-          child: TerminalView(
-            _terminal,
+          child: TerminalLinkTap(
+            terminal: _terminal,
             controller: _terminalController,
-            theme: isDark ? TerminalThemes.defaultTheme : _lightTerminalTheme,
-            padding: EdgeInsets.zero,
-            textStyle: TerminalStyle(fontSize: _fontSize),
-            // In copy mode: suppress soft keyboard but keep terminal input handling
-            // so the Listener-based drag scroll continues to work.
-            hardwareKeyboardOnly: _inCopyMode,
+            viewKey: _terminalViewKey,
+            child: TerminalView(
+              _terminal,
+              key: _terminalViewKey,
+              controller: _terminalController,
+              theme: isDark ? TerminalThemes.defaultTheme : _lightTerminalTheme,
+              padding: EdgeInsets.zero,
+              textStyle: TerminalStyle(fontSize: _fontSize),
+              // In copy mode: suppress soft keyboard but keep terminal input handling
+              // so the Listener-based drag scroll continues to work.
+              hardwareKeyboardOnly: _inCopyMode,
+            ),
           ),
         ),
     );

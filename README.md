@@ -17,6 +17,7 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 - **Command suggestions**: as you type, matching commands from `~/.bash_history` appear as tappable chips above the key bar — tap to complete
 - Special-keys bar for modifier combos and arrow keys
 - Reconnect button when the shell session exits
+- Tap a link (also in Tmux and Chat) to open it in the browser or copy it, even when it wraps over several lines
 
 ### Files Tab
 - Load a remote file over SSH → edit in a text field → save back
