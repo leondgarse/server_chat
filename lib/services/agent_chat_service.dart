@@ -1,4 +1,5 @@
 import 'dart:convert';
+import '../models/agent_prompt.dart';
 
 /// A Claude Code or Antigravity (agy) process running on the server.
 class LiveAgent {
@@ -50,7 +51,11 @@ class AgentUpdate {
 
   /// Null when the session file doesn't exist (yet).
   final TranscriptChunk? chunk;
-  AgentUpdate(this.agent, this.chunk);
+
+  /// The open dialog while the agent is `waiting`, null if it can't be
+  /// answered with a number.
+  final AgentPrompt? prompt;
+  AgentUpdate(this.agent, this.chunk, [this.prompt]);
 }
 
 /// Reads and drives agent sessions with plain shell commands. Scripts must run
@@ -82,6 +87,17 @@ pane_of() {
     while IFS= read -r l; do case "$a" in *" ${l%%|||*} "*) printf '%s\n' "${l#*|||}"; break;; esac; done
 }
 emit() { printf '@@R\t%s\t%s\n' "$(pane_of "$1")" "$J"; }
+# Prints the screen below the last full-width rule: an open dialog. -u, or
+# tmux may replace the box characters when the SSH session has no UTF-8 locale.
+dialog() {
+  r=$(printf "%$(tmux display-message -p -t "$1" '#{pane_width}')s" '' | sed 's/ /─/g')
+  tmux -u capture-pane -p -t "$1" |
+    awk -v r="$r" '$0==r {n=0; on=1; next} on {b[n++]=$0} END {for(i=0;i<n;i++) print b[i]}'
+}
+emit_dialog() {
+  P=$(pane_of "$1"); P=${P%%|||*}
+  [ -z "$P" ] || dialog "$P" | awk '{print "@@D\t" $0}'
+}
 agy() {
   command -v python3 >/dev/null 2>&1 && [ -d "$HOME/.gemini/antigravity-cli" ] || return 0
   python3 - "$@" <<'PYEOF'
@@ -89,14 +105,22 @@ import glob, json, os, sqlite3, subprocess, sys
 root = os.path.expanduser("~/.gemini/antigravity-cli")
 
 def query(path, sql, *args):
-    try:
-        c = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=2)
+    modes = ["mode=ro"]
+    # agy closes a conversation's DB while it waits. Opening a closed WAL
+    # database with mode=ro fails in some sqlite builds and leaves files behind
+    # in others; without a -wal file nothing is pending, so read it immutable.
+    if os.path.isfile(path) and not os.path.exists(path + "-wal"):
+        modes.insert(0, "immutable=1")
+    for m in modes:
         try:
-            return c.execute(sql, args).fetchall()
-        finally:
-            c.close()
-    except Exception:
-        return []
+            c = sqlite3.connect("file:%s?%s" % (path, m), uri=True, timeout=2)
+            try:
+                return c.execute(sql, args).fetchall()
+            finally:
+                c.close()
+        except Exception:
+            pass
+    return []
 
 # Each agy keeps presence/<conversation>.lock open for what it has loaded.
 def locks():
@@ -147,7 +171,7 @@ def put(s):
 # replace it, pickers open a panel below it. History separators are narrower rules.
 def box(pane):
     def tmux(*a):
-        return subprocess.run(("tmux",) + a, stdout=subprocess.PIPE).stdout.decode("utf-8", "replace")
+        return subprocess.run(("tmux", "-u") + a, stdout=subprocess.PIPE).stdout.decode("utf-8", "replace")
     width = int(tmux("display-message", "-p", "-t", pane, "#{pane_width}"))
     lines = [l.rstrip() for l in tmux("capture-pane", "-p", "-t", pane).splitlines() if l.strip()]
     rules = [i for i, l in enumerate(lines) if l == "\u2500" * width]
@@ -200,7 +224,10 @@ elif mode == "read":
 PYEOF
 }
 emit_agy() {
-  agy list "$@" | while IFS=$(printf '\t') read -r p J; do emit "$p"; done
+  agy list $1 | while IFS=$(printf '\t') read -r p J; do
+    emit "$p"
+    case "$2$J" in dialog*'"status": "waiting"'*) emit_dialog "$p";; esac
+  done
 }
 ''';
 
@@ -246,7 +273,7 @@ emit_agy
       {String provider = 'claude', String? pid, int? offset, int tailBytes = 0}) async {
     if (provider == 'agy') {
       final out = await run('''($_functions
-${pid == null ? '' : 'emit_agy ${_sq(pid)}'}
+${pid == null ? '' : 'emit_agy ${_sq(pid)} dialog'}
 agy read ${_sq(sessionId)} "${offset ?? ''}" $tailBytes
 )''');
       return _parseUpdate(out, sessionId);
@@ -254,7 +281,7 @@ agy read ${_sq(sessionId)} "${offset ?? ''}" $tailBytes
     // Only whole lines are returned. Records the chat doesn't show are dropped
     // here, as are inline images and signatures, to keep mobile traffic low.
     final out = await run('''($_functions
-${pid == null ? '' : 'load ${_sq(pid)} && emit ${_sq(pid)}'}
+${pid == null ? '' : 'load ${_sq(pid)} && emit ${_sq(pid)} && [ "\$(field status)" = waiting ] && emit_dialog ${_sq(pid)}'}
 F=\$(ls "\$HOME"/.claude/projects/*/${_sq(sessionId)}.jsonl 2>/dev/null | head -n1)
 [ -n "\$F" ] || exit 0
 S=\$(( \$(wc -c < "\$F") ))
@@ -282,13 +309,19 @@ range | LC_ALL=C grep -E '"type":"(user|assistant|queued_command)"|"subtype":"co
       if (agent == null || a?.sessionId == sessionId) agent = a;
       rest = rest.substring(nl + 1);
     }
+    final screen = <String>[];
+    while (rest.startsWith('@@D\t')) {
+      final nl = rest.indexOf('\n');
+      screen.add(rest.substring(4, nl));
+      rest = rest.substring(nl + 1);
+    }
     TranscriptChunk? chunk;
     if (rest.startsWith('@@O\t')) {
       final nl = rest.indexOf('\n');
       final f = rest.substring(0, nl).split('\t');
       chunk = TranscriptChunk(int.parse(f[1]), int.parse(f[2]), rest.substring(nl + 1));
     }
-    return AgentUpdate(agent, chunk);
+    return AgentUpdate(agent, chunk, AgentPrompt.parse(screen));
   }
 
   /// Re-checks everything on the server right before typing: the pane must
@@ -333,6 +366,18 @@ $type || { echo "@@ERR tmux refused the text"; exit 0; }
 sleep 0.4
 if [ "\$(status)" = waiting ]${slash ? '' : ' || ! ready'}; then echo "@@ERR A prompt opened meanwhile. Text not submitted"; exit 0; fi
 tmux send-keys -t "\$P" Enter && echo @@OK
+)''');
+    return _result(out);
+  }
+
+  /// Picks option [number] of [prompt]. The key acts at once, so it is only
+  /// pressed while the screen still shows exactly that dialog.
+  Future<String?> answer(LiveAgent a, AgentPrompt prompt, int number) async {
+    final out = await run('''($_functions${_target(a)}
+[ "\$(status)" = waiting ] || { echo "@@ERR It was already answered"; exit 0; }
+[ "\$(tmux display-message -p -t "\$P" '#{pane_in_mode}')" = 0 ] || tmux send-keys -t "\$P" -X cancel
+[ "\$(dialog "\$P" | head -n ${prompt.block.length})" = ${_sq(prompt.block.join('\n'))} ] || { echo "@@ERR The prompt changed. Check it again"; exit 0; }
+tmux send-keys -t "\$P" -l $number && echo @@OK
 )''');
     return _result(out);
   }

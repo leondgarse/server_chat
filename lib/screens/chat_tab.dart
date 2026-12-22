@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:provider/provider.dart';
+import '../models/agent_prompt.dart';
 import '../models/agent_transcript.dart';
 import '../models/app_state.dart';
 import '../services/agent_chat_service.dart';
@@ -23,6 +24,8 @@ class ChatTab extends StatefulWidget {
 
 class _ChatTabState extends State<ChatTab>
     with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
+  /// A prompt that just replaced another ignores taps meant for the old one.
+  static const _promptLock = Duration(milliseconds: 700);
   static const _initialTail = 512 * 1024;
 
   final TextEditingController _input = TextEditingController();
@@ -57,6 +60,9 @@ class _ChatTabState extends State<ChatTab>
   final List<String> _pending = [];
   bool _sending = false;
   bool _stopping = false;
+  AgentPrompt? _prompt;
+  DateTime _promptSince = DateTime(0);
+  bool _answering = false;
   String? _error;
 
   /// Item count when the user scrolled up. Newer items stay hidden until they
@@ -173,6 +179,7 @@ class _ChatTabState extends State<ChatTab>
     }
     setState(() {
       _agent = agent;
+      _showPrompt(update.prompt);
       if (agent != null && agent.name.isNotEmpty) _title = agent.name;
       final chunk = update.chunk;
       _noTranscript = chunk == null && _offset == null;
@@ -191,6 +198,19 @@ class _ChatTabState extends State<ChatTab>
     });
   }
 
+  void _showPrompt(AgentPrompt? prompt) {
+    if (prompt?.block.join('\n') != _prompt?.block.join('\n')) {
+      _promptSince = DateTime.now();
+      // Rebuild once the buttons unlock.
+      if (prompt != null) {
+        Timer(_promptLock, () {
+          if (mounted) setState(() {});
+        });
+      }
+    }
+    _prompt = prompt;
+  }
+
   static String _squash(String s) => s.replaceAll(RegExp(r'\s+'), ' ').trim();
 
   // ─── Actions ───────────────────────────────────────────────────────────────
@@ -202,6 +222,7 @@ class _ChatTabState extends State<ChatTab>
       _title = title;
       _provider = provider;
       _noTranscript = false;
+      _prompt = null;
       _agent = agent ?? _agentFor(id);
       _transcript = AgentTranscript();
       _offset = null;
@@ -262,6 +283,26 @@ class _ChatTabState extends State<ChatTab>
       _jumpToBottom();
       _schedule(const Duration(milliseconds: 300));
     }
+  }
+
+  Future<void> _answer(AgentPrompt prompt, PromptOption option) async {
+    final agent = _agent;
+    if (agent == null || _answering) return;
+    final generation = _generation;
+    setState(() => _answering = true);
+    String? error;
+    try {
+      error = await _service.answer(agent, prompt, option.number);
+    } catch (e) {
+      error = '$e';
+    }
+    if (!mounted) return;
+    setState(() {
+      _answering = false;
+      if (error == null && generation == _generation) _prompt = null;
+    });
+    if (error != null) _snack('Not answered: $error');
+    _schedule(const Duration(milliseconds: 400));
   }
 
   Future<void> _stop() async {
@@ -523,6 +564,46 @@ class _ChatTabState extends State<ChatTab>
     );
   }
 
+  Widget _buildPrompt(AgentPrompt prompt) {
+    final locked = _answering || DateTime.now().difference(_promptSince) < _promptLock;
+    return Container(
+      width: double.infinity,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.5),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      decoration: BoxDecoration(
+        color: Colors.orange.withValues(alpha: 0.12),
+        border: const Border(top: BorderSide(color: Colors.orange)),
+      ),
+      child: SingleChildScrollView(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          SelectableText(prompt.text, style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
+          const SizedBox(height: 8),
+          for (final o in prompt.options)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  alignment: Alignment.centerLeft,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                ),
+                onPressed: locked ? null : () => _answer(prompt, o),
+                // Never shortened: "always allow…" must be readable in full.
+                child: Text(o.description.isEmpty ? o.label : '${o.label}\n${o.description}'),
+              ),
+            ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: _openTmux,
+              child: Text(prompt.hasOtherAnswers ? 'Other answer in tmux' : 'Open in tmux'),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+
   Widget _buildInput() {
     final a = _agent;
     final canSend =
@@ -631,7 +712,10 @@ class _ChatTabState extends State<ChatTab>
                 ])
               : Column(children: [
                   Expanded(child: _buildChat()),
-                  _buildBanner(),
+                  if (_prompt != null && _error == null && _agent?.status == 'waiting')
+                    _buildPrompt(_prompt!)
+                  else
+                    _buildBanner(),
                   _buildInput(),
                 ]),
     );

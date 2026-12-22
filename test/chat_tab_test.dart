@@ -10,6 +10,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 class _FakeSsh extends SSHService {
   String status = 'idle';
   final sent = <String>[];
+  final answers = <String>[];
+  String dialog = '';
   String transcript = [
     {'type': 'user', 'message': {'content': 'hello'}},
     {'type': 'assistant', 'message': {'content': [
@@ -31,13 +33,21 @@ class _FakeSsh extends SSHService {
       sent.add(command);
       return '@@OK\n';
     }
+    if (command.contains('It was already answered')) {
+      answers.add(command);
+      status = 'idle';
+      return '@@OK\n';
+    }
     final row = '@@R\t%1|||0|||main\t${jsonEncode({
       'pid': 7, 'sessionId': 'abc-1', 'name': 'My session', 'cwd': '/w', 'status': status,
       if (status == 'waiting') 'waitingFor': 'permission prompt',
     })}\n';
     if (!command.contains('@@O')) return row;
     final first = command.contains(r'O=$((S-');
-    return '$row@@O\t${first ? 0 : 500}\t500\n${first ? transcript : ''}';
+    final screen = status == 'waiting' && dialog.isNotEmpty
+        ? dialog.split('\n').map((l) => '@@D\t$l\n').join()
+        : '';
+    return '$row$screen@@O\t${first ? 0 : 500}\t500\n${first ? transcript : ''}';
   }
 }
 
@@ -85,6 +95,22 @@ void main() {
     await tester.tap(find.byTooltip('Send'), warnIfMissed: false);
     await tester.pump();
     expect(state.fake.sent, hasLength(1));
+
+    state.fake.dialog = ' Bash command\n rm x\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n esc to cancel';
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    expect(find.textContaining('rm x'), findsOneWidget);
+    await tester.tap(find.text('No'), warnIfMissed: false);
+    await tester.pump();
+    expect(state.fake.answers, isEmpty, reason: 'locked right after it appears');
+    // The lock uses the wall clock.
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 750)));
+    await tester.pump(const Duration(milliseconds: 750));
+    await tester.tap(find.text('No'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(state.fake.answers.single, contains(r'-l 2 &&'));
+    expect(find.textContaining('Do you want to proceed?'), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
