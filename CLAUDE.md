@@ -239,6 +239,7 @@ The Files and Agent tabs share `AppState.currentPath`:
 - Debug builds use applicationId `com.mobilecoder.server_chat.dev` (`applicationIdSuffix` in `build.gradle.kts`) so they install next to the Play version (different signing key). ColorOS needs the on-phone confirmation for `adb install` (else `Failure [-99]`)
 
 - **Flutter 3.41.4 (Dart 3.11.1)** — pinned in CI. dartssh2 2.13.0 does not compile on Flutter ≥3.47 (Dart 3.13 type promotion), and a newer Flutter rewrites SDK-pinned entries in `pubspec.lock`
+- macOS desktop: minimum 12.0 (newer Xcode rejects 10.15; set in `project.pbxproj` and forced on all pods in `macos/Podfile`) and the sandbox needs `network.client` for SSH. Running a newer Flutter here rewrites `macos/`, `ios/`, `pubspec.lock` and `analysis_options.yaml`: discard those changes
 - `xterm` comes from upstream `TerminalStudio/xterm.dart` pinned at `d35ba2cc` (the `termius/xterm.dart` fork was deleted; its HEAD was that commit)
 - Release signing: `android/key.properties` (git-ignored, `storeFile=../../keys/upload-keystore.jks`); a release build without the keystore fails instead of debug-signing
 
