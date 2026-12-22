@@ -13,7 +13,7 @@ server_chat/              # Flutter app root (main codebase)
 │   │   ├── agent_prompt.dart        # Terminal dialog → question + options (pure Dart, unit tested)
 │   │   └── agent_transcript.dart    # Session .jsonl → chat items (pure Dart, unit tested)
 │   ├── screens/
-│   │   ├── home_screen.dart         # Bottom nav: Chat / Files / PTY / Agent / Tmux + auto-connect
+│   │   ├── home_screen.dart         # Bottom nav: Files / PTY / Chat / Agent / Tmux + auto-connect
 │   │   ├── connect_tab.dart         # SSH form + saved profiles + local port tunnels
 │   │   ├── chat_tab.dart            # Chat view of Claude Code / agy sessions
 │   │   ├── pty_tab.dart             # Persistent PTY shell tab (xterm, AutomaticKeepAlive)

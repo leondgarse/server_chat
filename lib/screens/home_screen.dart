@@ -24,9 +24,9 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _tabs = [
-      const ChatTab(),
       const FileEditTab(),
       const PtyTab(),
+      const ChatTab(),
       const ClaudeTab(),
       const TmuxTab(),
     ];
@@ -65,7 +65,9 @@ class _HomeScreenState extends State<HomeScreen> {
             if (data['profiles'] is Map &&
                 (prefs.getString('ssh_profiles') ?? '').isEmpty) {
               await prefs.setString(
-                  'ssh_profiles', jsonEncode(data['profiles']));
+                'ssh_profiles',
+                jsonEncode(data['profiles']),
+              );
             }
           }
         } catch (_) {}
@@ -82,17 +84,87 @@ class _HomeScreenState extends State<HomeScreen> {
     final state = context.watch<AppState>();
     return Scaffold(
       body: IndexedStack(index: state.homeTab, children: _tabs),
-      bottomNavigationBar: BottomNavigationBar(
-        currentIndex: state.homeTab,
-        onTap: state.setHomeTab,
-        type: BottomNavigationBarType.fixed,
-        items: const [
-          BottomNavigationBarItem(icon: Icon(Icons.chat_bubble_outline), label: 'CHAT'),
-          BottomNavigationBarItem(icon: Icon(Icons.folder),     label: 'FILES'),
-          BottomNavigationBarItem(icon: Icon(Icons.terminal),   label: 'PTY'),
-          BottomNavigationBarItem(icon: Icon(Icons.smart_toy),  label: 'AGENT'),
-          BottomNavigationBarItem(icon: Icon(Icons.view_agenda),label: 'TMUX'),
-        ],
+      bottomNavigationBar: _TabBar(
+        selectedIndex: state.homeTab,
+        onSelect: state.setHomeTab,
+      ),
+    );
+  }
+}
+
+class _TabBar extends StatelessWidget {
+  const _TabBar({required this.selectedIndex, required this.onSelect});
+
+  final int selectedIndex;
+  final ValueChanged<int> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final accent = theme.brightness == Brightness.dark
+        ? const Color(0xFFA7B9FF)
+        : colors.primary;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: colors.onSurface.withValues(alpha: 0.12))),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(top: 1),
+        child: NavigationBarTheme(
+          data: NavigationBarThemeData(
+            iconTheme: WidgetStateProperty.resolveWith(
+              (states) => IconThemeData(
+                size: 22,
+                color: states.contains(WidgetState.selected)
+                    ? accent
+                    : colors.onSurfaceVariant,
+              ),
+            ),
+            labelTextStyle: WidgetStateProperty.resolveWith(
+              (states) => TextStyle(
+                fontSize: 11,
+                fontWeight: states.contains(WidgetState.selected)
+                    ? FontWeight.w700
+                    : FontWeight.w500,
+                color: states.contains(WidgetState.selected)
+                    ? accent
+                    : colors.onSurfaceVariant,
+              ),
+            ),
+          ),
+          child: NavigationBar(
+            selectedIndex: selectedIndex,
+            onDestinationSelected: onSelect,
+            height: 66,
+            elevation: 0,
+            backgroundColor: theme.scaffoldBackgroundColor,
+            indicatorColor: accent.withValues(alpha: 0.14),
+            destinations: const [
+              NavigationDestination(
+                icon: Icon(Icons.folder_outlined),
+                selectedIcon: Icon(Icons.folder),
+                label: 'FILES',
+              ),
+              NavigationDestination(icon: Icon(Icons.terminal), label: 'PTY'),
+              NavigationDestination(
+                icon: Icon(Icons.chat_bubble_outline),
+                selectedIcon: Icon(Icons.chat_bubble),
+                label: 'CHAT',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.smart_toy_outlined),
+                selectedIcon: Icon(Icons.smart_toy),
+                label: 'AGENT',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.view_agenda_outlined),
+                selectedIcon: Icon(Icons.view_agenda),
+                label: 'TMUX',
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

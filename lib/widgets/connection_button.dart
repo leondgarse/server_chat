@@ -6,6 +6,19 @@ import '../screens/connect_tab.dart';
 class ConnectionButton extends StatelessWidget {
   const ConnectionButton({super.key});
 
+  static void open(BuildContext context) {
+    final state = context.read<AppState>();
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ChangeNotifierProvider.value(
+          value: state,
+          child: const Scaffold(body: ConnectTab()),
+        ),
+        fullscreenDialog: true,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
@@ -20,7 +33,8 @@ class ConnectionButton extends StatelessWidget {
     } else if (connecting) {
       tooltip = 'Reconnecting…';
       icon = const SizedBox(
-        width: 18, height: 18,
+        width: 18,
+        height: 18,
         child: CircularProgressIndicator(strokeWidth: 2, color: Colors.orange),
       );
     } else {
@@ -30,22 +44,7 @@ class ConnectionButton extends StatelessWidget {
 
     return Tooltip(
       message: tooltip,
-      child: IconButton(
-        icon: icon,
-        onPressed: () {
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => ChangeNotifierProvider.value(
-                value: state,
-                child: const Scaffold(
-                  body: ConnectTab(),
-                ),
-              ),
-              fullscreenDialog: true,
-            ),
-          );
-        },
-      ),
+      child: IconButton(icon: icon, onPressed: () => open(context)),
     );
   }
 }

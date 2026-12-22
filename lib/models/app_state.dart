@@ -61,7 +61,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   // ── Navigation ─────────────────────────────────────────────────────────────
 
-  static const chatTabIndex = 0;
+  static const chatTabIndex = 2;
+  static const agentTabIndex = 3;
 
   int _homeTab = chatTabIndex;
   int get homeTab => _homeTab;

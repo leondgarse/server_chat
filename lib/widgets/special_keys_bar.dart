@@ -179,14 +179,11 @@ class _SpecialKeysBarState extends State<SpecialKeysBar> {
       _FixedKeyBtn(label: '|',  width: 36, onTap: () { HapticFeedback.lightImpact(); widget.onKey('|'); }),
       _FixedKeyBtn(label: '-',  width: 36, onTap: () { HapticFeedback.lightImpact(); widget.onKey('-'); }),
     ];
-    // RET fills remaining space (Expanded), consistent with original behaviour
-    final retBtn = Expanded(
-      child: _KeyBtn(
-        label: 'RET',
-        icon: Icons.keyboard_return,
-        onTap: () => _tapDirect('Enter'),
-        accent: AppTheme.primaryBlue,
-      ),
+    final retBtn = _KeyBtn(
+      label: 'RET',
+      icon: Icons.keyboard_return,
+      onTap: () => _tapDirect('Enter'),
+      accent: AppTheme.primaryBlue,
     );
 
     // Invisible 1px TextField that captures the next soft-keyboard character
@@ -230,7 +227,7 @@ class _SpecialKeysBarState extends State<SpecialKeysBar> {
                 padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
                 child: Row(
                   children: [
-                    if (prefixBtn != null) prefixBtn,
+                    ?prefixBtn,
                     ...modifiers,
                     ...specials,
                     ...arrows,
@@ -245,7 +242,7 @@ class _SpecialKeysBarState extends State<SpecialKeysBar> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(4, 4, 4, 2),
                 child: Row(children: [
-                  if (prefixBtn != null) prefixBtn,
+                  ?prefixBtn,
                   ...modifiers,
                   ...specials,
                 ]),
@@ -274,16 +271,12 @@ class _SpecialKeysBarState extends State<SpecialKeysBar> {
 class _FixedKeyBtn extends StatelessWidget {
   final String label;
   final double width;
-  final IconData? icon;
   final VoidCallback onTap;
-  final Color? accent;
 
   const _FixedKeyBtn({
     required this.label,
     required this.width,
     required this.onTap,
-    this.icon,
-    this.accent,
   });
 
   @override
@@ -292,7 +285,6 @@ class _FixedKeyBtn extends StatelessWidget {
     final bg     = isDark ? Colors.grey.shade800 : Colors.grey.shade300;
     final fg     = isDark ? Colors.white70 : Colors.black87;
     final border = isDark ? Colors.black : Colors.grey.shade400;
-    final color  = accent ?? fg;
 
     return GestureDetector(
       onTap: onTap,
@@ -301,30 +293,18 @@ class _FixedKeyBtn extends StatelessWidget {
         height: 34,
         margin: const EdgeInsets.symmetric(horizontal: 2),
         decoration: BoxDecoration(
-          color: accent != null ? accent!.withValues(alpha: 0.18) : bg,
+          color: bg,
           borderRadius: BorderRadius.circular(5),
           border: Border(
             bottom: BorderSide(
-              color: accent != null ? accent!.withValues(alpha: 0.4) : border,
+              color: border,
               width: 2,
             ),
           ),
         ),
         child: Center(
-          child: icon != null
-              ? Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(icon, size: 12, color: color),
-                    const SizedBox(width: 2),
-                    Text(label,
-                        style: TextStyle(
-                            fontSize: 9, fontWeight: FontWeight.w700, color: color)),
-                  ],
-                )
-              : Text(label,
-                  style: TextStyle(
-                      fontSize: 9, fontWeight: FontWeight.w700, color: color)),
+          child: Text(label,
+              style: TextStyle(fontSize: 9, fontWeight: FontWeight.w700, color: fg)),
         ),
       ),
     );

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/app_state.dart';
+import '../services/codex_script.dart';
 import '../utils/text_truncator.dart';
 import '../utils/theme.dart';
 import '../widgets/remote_path_picker.dart';
@@ -12,9 +13,16 @@ import '../widgets/connection_button.dart';
 import '../widgets/theme_switch_button.dart';
 import 'tmux_tab.dart';
 
-/// Prefix of the tmux sessions that host Remote Control Claude / Antigravity processes.
+/// Window prefixes for agents launched in tmux.
 const String _rcPrefix = 'crc-';
 const String _agyRcPrefix = 'arc-';
+const String _codexPrefix = 'codex-';
+
+String _prefix(String provider) => switch (provider) {
+  'codex' => _codexPrefix,
+  'agy' => _agyRcPrefix,
+  _ => _rcPrefix,
+};
 
 /// Shared tmux session that hosts every Remote Control process, one window
 /// each (window name = `crc-<id8>` / `arc-<id8>`).
@@ -28,9 +36,9 @@ const int _collapsedFetch = 8;
 const int _expandedFetch = 100;
 
 bool _isRcSessionName(String name) =>
-    name.startsWith(_rcPrefix) || name.startsWith(_agyRcPrefix);
+    name.startsWith(_rcPrefix) || name.startsWith(_agyRcPrefix) || name.startsWith(_codexPrefix);
 
-/// One Claude Code or Antigravity (agy) conversation for a working directory.
+/// One agent conversation for a working directory.
 class ClaudeHistorySession {
   final String id;
   final DateTime modified;
@@ -38,7 +46,7 @@ class ClaudeHistorySession {
   final int userTurns;
   final String title;
   final String? lastPrompt;
-  final String provider; // 'claude' or 'agy'
+  final String provider;
 
   ClaudeHistorySession({
     required this.id,
@@ -52,7 +60,7 @@ class ClaudeHistorySession {
 
   bool get isAgy => provider == 'agy';
   String get shortId => id.length > 8 ? id.substring(0, 8) : id;
-  String get tmuxName => '${isAgy ? _agyRcPrefix : _rcPrefix}$shortId';
+  String get tmuxName => '${_prefix(provider)}${provider == 'codex' ? id : shortId}';
 }
 
 /// One row of `tmux list-panes -a`.
@@ -99,7 +107,6 @@ class _LiveSession {
   final _PaneInfo? pane; // null → not inside a (default-server) tmux pane
   _LiveSession(this.id, this.pid, this.provider, this.status, this.pane);
 
-  bool get isAgy => provider == 'agy';
   String get shortId => id.length > 8 ? id.substring(0, 8) : id;
   String get paneLabel =>
       pane == null ? 'pid $pid' : '${pane!.session}:${pane!.windowIndex ?? ''} ${pane!.paneId}';
@@ -125,6 +132,7 @@ class _ClaudeTabState extends State<ClaudeTab> with AutomaticKeepAliveClientMixi
   /// Total sessions on the server per provider (the list may be truncated).
   int _totalClaude = 0;
   int _totalAgy = 0;
+  int _totalCodex = 0;
   bool _showAll = false;
   bool _loading = false;
   bool _reloadPending = false;
@@ -132,10 +140,11 @@ class _ClaudeTabState extends State<ClaudeTab> with AutomaticKeepAliveClientMixi
   String _loadedPath = '';
   int? _seenConnId;
 
-  /// The CLI command used to invoke Claude (default: 'claude') and Antigravity (default: 'agy').
+  /// Configured agent CLI commands.
   /// Can be a full path, shell alias, or wrapper function defined in .bashrc.
   String _claudeCmd = 'claude';
   String _agyCmd = 'agy';
+  String _codexCmd = 'codex';
   bool _skipPermissions = false;
 
   @override
@@ -153,6 +162,7 @@ class _ClaudeTabState extends State<ClaudeTab> with AutomaticKeepAliveClientMixi
       setState(() {
         if (saved != null && saved.trim().isNotEmpty) _claudeCmd = saved.trim();
         if (savedAgy != null && savedAgy.trim().isNotEmpty) _agyCmd = savedAgy.trim();
+        _codexCmd = prefs.getString('codex_cmd') ?? 'codex';
         _skipPermissions = prefs.getBool('claude_rc_skip_perms') ?? false;
       });
     });
@@ -257,12 +267,14 @@ class _ClaudeTabState extends State<ClaudeTab> with AutomaticKeepAliveClientMixi
   // ─── Remote queries ────────────────────────────────────────────────────────
 
   /// Lists `~/.claude/projects/<encoded path>/*.jsonl` (newest first) and
-  /// Antigravity CLI (`~/.gemini/antigravity-cli/conversation_summaries.db`)
+  /// Codex rollouts and Antigravity CLI (`~/.gemini/antigravity-cli/conversation_summaries.db`)
   /// sessions for [path].
   String _listScript(String path, int limit) => '''
 P=${_sq(path)}
 R=\$(cd "\$P" 2>/dev/null && pwd -P) || R="\$P"
 LIMIT=$limit
+$codexScript
+codex_sessions history "\$R" "\$LIMIT"
 # Live Claude processes: ~/.claude/sessions/<pid>.json. procStart must match
 # /proc/<pid>/stat starttime so a stale file with a reused pid is ignored.
 for F in "\$HOME"/.claude/sessions/*.json; do
@@ -517,6 +529,7 @@ fi
         final totals = _parseTotals(out);
         _totalClaude = totals['claude'] ?? 0;
         _totalAgy = totals['agy'] ?? 0;
+        _totalCodex = totals['codex'] ?? 0;
         _loadedPath = path;
       });
     } catch (e) {
@@ -666,9 +679,12 @@ fi
       p != null &&
       ((p.session == _rcSession && _isRcSessionName(p.windowName)) || _isRcSessionName(p.session));
 
-  /// Build the shell command that runs claude or agy with Remote Control on.
-  String _claudeRcCommand({String? resumeId, String? name, bool isAgy = false}) {
-    if (isAgy) {
+  /// Codex uses its interactive CLI. Only Claude and agy take --remote-control.
+  String _agentCommand({String? resumeId, String? name, required String provider}) {
+    if (provider == 'codex') {
+      return resumeId == null ? _codexCmd : '$_codexCmd resume ${_sq(resumeId)}';
+    }
+    if (provider == 'agy') {
       final cmd = _agyCmd.isEmpty ? 'agy' : _agyCmd;
       final b = StringBuffer(cmd);
       if (resumeId != null) b.write(' --conversation $resumeId');
@@ -685,22 +701,22 @@ fi
     return b.toString();
   }
 
-  /// Start claude or agy inside a detached tmux session so it keeps running
+  /// Start an agent inside a detached tmux session so it keeps running
   /// after this SSH connection drops.
   Future<void> _startRc({
     required String tmuxName,
     required String path,
     String? resumeId,
     String? name,
-    bool isAgy = false,
+    required String provider,
   }) async {
     final state = Provider.of<AppState>(context, listen: false);
     if (!state.isConnected) {
       _snack('Not connected');
       return;
     }
-    final cliCmd = _claudeRcCommand(resumeId: resumeId, name: name, isAgy: isAgy);
-    final label = isAgy ? 'agy' : 'claude';
+    final cliCmd = _agentCommand(resumeId: resumeId, name: name, provider: provider);
+    final label = provider;
     // bash -l -i so aliases/functions from .bashrc (custom command) work.
     // Ensure ~/.local/bin is on PATH so ~/.local/bin/agy or claude is found.
     // After the CLI exits, keep the pane open so errors stay readable.
@@ -729,7 +745,7 @@ echo "@@OK \$W"
         _snack('Already running in tmux "$tmuxName"');
       } else if (out.contains('@@OK')) {
         windowId = RegExp(r'@@OK (@\d+)').firstMatch(out)?.group(1);
-        _snack('Remote Control starting in tmux "$_rcSession:$tmuxName"');
+        _snack('$label starting in tmux "$_rcSession:$tmuxName"');
       } else {
         _snack('Failed to start tmux session${out.trim().isEmpty ? "" : ": ${out.trim()}"}');
         return;
@@ -793,7 +809,7 @@ echo "@@OK \$W"
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Stop Remote Control?'),
+        title: const Text('Stop agent?'),
         content: Text('Kills tmux ${proc.legacy ? "session" : "window"} "$tmuxName" and the process in it. '
             'The conversation history is kept and can be started again.'),
         actions: [
@@ -886,12 +902,12 @@ echo "@@OK \$W"
   void _quickStart(ClaudeHistorySession s) {
     final live = _live[s.id];
     if (_rcProcs[s.tmuxName] != null) return;
-    if (live != null && live.pane != null && !live.isAgy && !_isRcPane(live.pane)) {
+    if (live != null && live.pane != null && live.provider == 'claude' && !_isRcPane(live.pane)) {
       _sendRc(live);
     } else if (live != null) {
       _showSessionSheet(s); // running somewhere we can't drive — let the user decide
     } else {
-      _startRc(tmuxName: s.tmuxName, path: _loadedPath, resumeId: s.id, isAgy: s.isAgy);
+      _startRc(tmuxName: s.tmuxName, path: _loadedPath, resumeId: s.id, provider: s.provider);
     }
   }
 
@@ -901,11 +917,12 @@ echo "@@OK \$W"
     // Running elsewhere (not one of our RC windows).
     final live = running ? null : _live[s.id];
     final livePane = live?.pane;
-    final canSendRc = live != null && livePane != null && !live.isAgy && !_isRcPane(livePane);
-    final baseCmd = s.isAgy
+    final canSendRc = live != null && livePane != null && live.provider == 'claude' && !_isRcPane(livePane);
+    final codex = s.provider == 'codex';
+    final baseCmd = codex ? _codexCmd : s.isAgy
         ? (_agyCmd.isEmpty ? 'agy' : _agyCmd)
         : (_claudeCmd.isEmpty ? 'claude' : _claudeCmd);
-    final flag = s.isAgy ? '--conversation' : '--resume';
+    final flag = codex ? 'resume' : s.isAgy ? '--conversation' : '--resume';
     final resumeCmd = 'cd ${_sq(_loadedPath)} && $baseCmd $flag ${s.id}';
     await showModalBottomSheet<void>(
       context: context,
@@ -926,7 +943,7 @@ echo "@@OK \$W"
                         overflow: TextOverflow.ellipsis,
                         style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
                   ),
-                  if (s.isAgy) ...[
+                  if (s.provider != 'claude') ...[
                     const SizedBox(width: 8),
                     _providerBadge(s),
                   ],
@@ -946,7 +963,9 @@ echo "@@OK \$W"
               ListTile(
                 leading: const Icon(Icons.chat_bubble_outline, color: AppTheme.primaryBlue),
                 title: const Text('Open chat'),
-                subtitle: Text(running || live != null
+                subtitle: Text(codex && _live[s.id]?.pane == null
+                    ? 'Read-only until a Codex pane is identified'
+                    : running || live != null
                     ? 'Read and reply in the CHAT tab'
                     : 'Read-only until it is started'),
                 onTap: () {
@@ -994,22 +1013,22 @@ echo "@@OK \$W"
                   ),
                 ],
               ],
-              if (!running)
+              if (!running && !(codex && live?.pane != null))
                 ListTile(
                   leading: Icon(Icons.play_circle_outline,
                       color: live == null ? AppTheme.primaryBlue : Colors.grey),
-                  title: Text(live == null
+                  title: Text(codex ? 'Resume Codex in tmux' : live == null
                       ? 'Start in Remote Control'
                       : 'Start a second copy in Remote Control'),
                   subtitle: Text(live == null
-                      ? '$baseCmd $flag ${s.shortId}… --remote-control  (tmux: $_rcSession:${s.tmuxName})'
+                      ? '$baseCmd $flag ${s.shortId}…${codex ? '' : ' --remote-control'}  (tmux: $_rcSession:${s.tmuxName})'
                       : 'The running one keeps going — both would write to this conversation'),
                   onTap: () {
                     Navigator.pop(ctx);
-                    _startRc(tmuxName: s.tmuxName, path: _loadedPath, resumeId: s.id, isAgy: s.isAgy);
+                    _startRc(tmuxName: s.tmuxName, path: _loadedPath, resumeId: s.id, provider: s.provider);
                   },
                 )
-              else ...[
+              else if (proc != null) ...[
                 ListTile(
                   leading: const Icon(Icons.qr_code_2),
                   title: const Text('Show status / session URL'),
@@ -1029,7 +1048,7 @@ echo "@@OK \$W"
                 ),
                 ListTile(
                   leading: const Icon(Icons.stop_circle_outlined, color: Colors.red),
-                  title: const Text('Stop Remote Control'),
+                  title: const Text('Stop agent'),
                   onTap: () {
                     Navigator.pop(ctx);
                     _stopRc(proc);
@@ -1059,27 +1078,30 @@ echo "@@OK \$W"
     }
     final path = _resolvedPath(state);
     final nameCtrl = TextEditingController();
-    bool useAgy = _sessions.isNotEmpty && _sessions.every((s) => s.isAgy);
+    final providers = _sessions.map((s) => s.provider).toSet();
+    var provider = providers.length == 1 ? providers.single : 'claude';
     final res = await showDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('New Remote Control session'),
+          title: const Text('New agent session'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(path, style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
               const SizedBox(height: 12),
-              SegmentedButton<bool>(
-                segments: const [
-                  ButtonSegment(value: false, label: Text('Claude'), icon: Icon(Icons.terminal, size: 16)),
-                  ButtonSegment(value: true, label: Text('Antigravity (agy)'), icon: Icon(Icons.auto_awesome, size: 16)),
+              DropdownButton<String>(
+                isExpanded: true,
+                value: provider,
+                items: const [
+                  DropdownMenuItem(value: 'claude', child: Text('Claude')),
+                  DropdownMenuItem(value: 'agy', child: Text('Antigravity (agy)')),
+                  DropdownMenuItem(value: 'codex', child: Text('Codex')),
                 ],
-                selected: {useAgy},
-                onSelectionChanged: (v) => setDialogState(() => useAgy = v.first),
+                onChanged: (v) => setDialogState(() => provider = v!),
               ),
-              if (!useAgy) ...[
+              if (provider == 'claude') ...[
                 const SizedBox(height: 12),
                 TextField(
                   controller: nameCtrl,
@@ -1088,7 +1110,7 @@ echo "@@OK \$W"
                     labelText: 'Session name (optional)',
                     helperText: 'Shown in the Claude app session list',
                   ),
-                  onSubmitted: (v) => Navigator.pop(ctx, {'name': v, 'agy': useAgy}),
+                  onSubmitted: (v) => Navigator.pop(ctx, {'name': v}),
                 ),
               ],
             ],
@@ -1096,7 +1118,7 @@ echo "@@OK \$W"
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
             FilledButton(
-              onPressed: () => Navigator.pop(ctx, {'name': nameCtrl.text, 'agy': useAgy}),
+              onPressed: () => Navigator.pop(ctx, {'name': nameCtrl.text}),
               child: const Text('Start'),
             ),
           ],
@@ -1105,16 +1127,16 @@ echo "@@OK \$W"
     );
     nameCtrl.dispose();
     if (res == null || !mounted) return;
-    final isAgy = res['agy'] == true;
     final name = res['name'] as String?;
     final stamp = DateTime.now().millisecondsSinceEpoch.toRadixString(36);
-    final prefix = isAgy ? _agyRcPrefix : _rcPrefix;
-    await _startRc(tmuxName: '${prefix}new-$stamp', path: path, name: name, isAgy: isAgy);
+    final prefix = _prefix(provider);
+    await _startRc(tmuxName: '${prefix}new-$stamp', path: path, name: name, provider: provider);
   }
 
   Future<void> _showSettingsDialog() async {
     final ctrl = TextEditingController(text: _claudeCmd);
     final agyCtrl = TextEditingController(text: _agyCmd);
+    final codexCtrl = TextEditingController(text: _codexCmd);
     bool skip = _skipPermissions;
     final ok = await showDialog<bool>(
       context: context,
@@ -1146,12 +1168,20 @@ echo "@@OK \$W"
                   ),
                 ),
                 const SizedBox(height: 8),
+                TextField(
+                  controller: codexCtrl,
+                  onChanged: (_) => setDialogState(() {}),
+                  decoration: const InputDecoration(
+                    hintText: 'codex',
+                    labelText: 'Codex command / path',
+                  ),
+                ),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
                   value: skip,
                   onChanged: (v) => setDialogState(() => skip = v ?? false),
                   title: const Text('--dangerously-skip-permissions'),
-                  subtitle: const Text('Otherwise approve tool use from the app'),
+                  subtitle: const Text('Claude and Antigravity only'),
                 ),
                 const SizedBox(height: 4),
                 const Text('Resume commands:', style: TextStyle(fontSize: 11, color: Colors.grey)),
@@ -1167,9 +1197,10 @@ echo "@@OK \$W"
                     () {
                       final cmd = ctrl.text.trim().isEmpty ? 'claude' : ctrl.text.trim();
                       final acmd = agyCtrl.text.trim().isEmpty ? 'agy' : agyCtrl.text.trim();
+                      final cc = codexCtrl.text.trim().isEmpty ? 'codex' : codexCtrl.text.trim();
                       final sp = skip ? ' --dangerously-skip-permissions' : '';
                       return '$cmd --resume <id>$sp --remote-control\n'
-                          '$acmd --conversation <id>$sp --remote-control';
+                          '$acmd --conversation <id>$sp --remote-control\n$cc resume <id>';
                     }(),
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
                   ),
@@ -1188,15 +1219,19 @@ echo "@@OK \$W"
     final acmd = agyCtrl.text.trim();
     ctrl.dispose();
     agyCtrl.dispose();
+    final cc = codexCtrl.text.trim();
+    codexCtrl.dispose();
     if (ok != true || !mounted) return;
     setState(() {
       if (cmd.isNotEmpty) _claudeCmd = cmd;
+      _codexCmd = cc.isEmpty ? 'codex' : cc;
       if (acmd.isNotEmpty) _agyCmd = acmd;
       _skipPermissions = skip;
     });
     final prefs = await SharedPreferences.getInstance();
     if (cmd.isNotEmpty) await prefs.setString('claude_cmd', cmd);
     if (acmd.isNotEmpty) await prefs.setString('agy_cmd', acmd);
+    await prefs.setString('codex_cmd', _codexCmd);
     await prefs.setBool('claude_rc_skip_perms', skip);
   }
 
@@ -1282,7 +1317,7 @@ echo "@@OK \$W"
 
   Widget _providerBadge(ClaudeHistorySession s) {
     final color = s.isAgy ? Colors.deepPurpleAccent : AppTheme.primaryBlue;
-    final label = s.isAgy ? 'AGY' : 'CC';
+    final label = s.isAgy ? 'AGY' : 'CODEX';
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
@@ -1307,7 +1342,7 @@ echo "@@OK \$W"
       child: Row(mainAxisSize: MainAxisSize.min, children: [
         Icon(p.exited ? Icons.error_outline : Icons.cast_connected, size: 12, color: color),
         const SizedBox(width: 4),
-        Text(p.exited ? 'exited' : 'RC', style: TextStyle(fontSize: 11, color: color, fontWeight: FontWeight.bold)),
+        Text(p.exited ? 'exited' : p.tmuxName.startsWith(_codexPrefix) ? 'Codex' : 'RC', style: TextStyle(fontSize: 11, color: color, fontWeight: FontWeight.bold)),
       ]),
     );
   }
@@ -1364,7 +1399,7 @@ echo "@@OK \$W"
                       color: isDark ? AppTheme.textPrimaryDark : AppTheme.textPrimaryLight,
                     )),
               ),
-              if (s.isAgy) ...[const SizedBox(width: 6), _providerBadge(s)],
+              if (s.provider != 'claude') ...[const SizedBox(width: 6), _providerBadge(s)],
               if (proc != null) ...[const SizedBox(width: 6), _rcBadge(proc)],
               if (live != null) ...[const SizedBox(width: 6), _liveBadge(live)],
             ]),
@@ -1398,7 +1433,8 @@ echo "@@OK \$W"
     final listed = _sessions.map((s) => s.tmuxName).toSet();
     final others = _rcProcs.values.where((p) => !listed.contains(p.tmuxName)).toList();
     final agySessions = _sessions.where((s) => s.isAgy).toList();
-    final claudeSessions = _sessions.where((s) => !s.isAgy).toList();
+    final claudeSessions = _sessions.where((s) => s.provider == 'claude').toList();
+    final codexSessions = _sessions.where((s) => s.provider == 'codex').toList();
     // Live processes in this dir with no card (not yet written / outside the
     // top-N) and not already one of our RC windows.
     final listedIds = _sessions.map((s) => s.id).toSet();
@@ -1408,7 +1444,7 @@ echo "@@OK \$W"
 
     final children = <Widget>[];
     if (others.isNotEmpty) {
-      children.add(_sectionHeader('Active Remote Control'));
+      children.add(_sectionHeader('Active tmux agents'));
       for (final p in others) {
         children.add(ListTile(
           dense: true,
@@ -1434,11 +1470,11 @@ echo "@@OK \$W"
     if (liveOthers.isNotEmpty) {
       children.add(_sectionHeader('Running here'));
       for (final l in liveOthers) {
-        final canRc = l.pane != null && !l.isAgy;
+        final canRc = l.pane != null && l.provider == 'claude';
         children.add(ListTile(
           dense: true,
           leading: _liveBadge(l),
-          title: Text('${l.isAgy ? "agy" : "claude"} ${l.shortId}',
+          title: Text('${l.provider} ${l.shortId}',
               style: const TextStyle(fontFamily: 'monospace')),
           subtitle: Text(l.pane == null ? 'pid ${l.pid} (outside tmux)' : 'tmux ${l.paneLabel}',
               maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -1467,16 +1503,16 @@ echo "@@OK \$W"
         ));
       }
     }
-    if (claudeSessions.isNotEmpty || agySessions.isEmpty) {
+    if (claudeSessions.isNotEmpty || _sessions.isEmpty) {
       final total = _showAll ? claudeSessions.length : _totalClaude;
       children.add(_sectionHeader(
-          '${agySessions.isNotEmpty ? "Claude" : "History"}${claudeSessions.isEmpty ? "" : " ($total)"}'));
-      if (claudeSessions.isEmpty && agySessions.isEmpty && !_loading) {
+          '${agySessions.isNotEmpty || codexSessions.isNotEmpty ? "Claude" : "History"}${claudeSessions.isEmpty ? "" : " ($total)"}'));
+      if (_sessions.isEmpty && !_loading) {
         children.add(Padding(
           padding: const EdgeInsets.all(24),
           child: Text(
-            'No Claude or Antigravity sessions found for\n${_loadedPath.isEmpty ? _pathController.text : _loadedPath}\n\n'
-            'Tap "New" to start one with Remote Control.',
+            'No Claude, Codex or Antigravity sessions found for\n${_loadedPath.isEmpty ? _pathController.text : _loadedPath}\n\n'
+            'Tap "New" to start one in tmux.',
             textAlign: TextAlign.center,
             style: const TextStyle(color: Colors.grey),
           ),
@@ -1484,6 +1520,11 @@ echo "@@OK \$W"
       }
       children.addAll(_visible(claudeSessions).map(_buildSessionCard));
       children.addAll(_moreButton(claudeSessions.length, _totalClaude));
+    }
+    if (codexSessions.isNotEmpty) {
+      children.add(_sectionHeader('Codex (${_showAll ? codexSessions.length : _totalCodex})'));
+      children.addAll(_visible(codexSessions).map(_buildSessionCard));
+      children.addAll(_moreButton(codexSessions.length, _totalCodex));
     }
     if (agySessions.isNotEmpty) {
       children.add(_sectionHeader('Antigravity (${_showAll ? agySessions.length : _totalAgy})'));
@@ -1568,7 +1609,7 @@ echo "@@OK \$W"
           IconButton(
             icon: const Icon(Icons.settings, size: 20),
             onPressed: _showSettingsDialog,
-            tooltip: 'Agent commands ($_claudeCmd / $_agyCmd)',
+            tooltip: 'Agent commands ($_claudeCmd / $_agyCmd / $_codexCmd)',
           ),
           const ThemeSwitchButton(),
           const ConnectionButton(),
@@ -1665,8 +1706,7 @@ class _PeekDialogState extends State<_PeekDialog> {
             )
           else
             const Text(
-              'Open the Claude app → Code to find this session. '
-              'If claude is waiting on a prompt (trust / enable Remote Control), attach to answer it.',
+              'Attach to answer prompts or start chatting in the terminal.',
               style: TextStyle(fontSize: 12, color: Colors.grey),
             ),
           const SizedBox(height: 8),

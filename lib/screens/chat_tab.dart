@@ -13,7 +13,7 @@ import '../widgets/link_sheet.dart';
 import '../widgets/theme_switch_button.dart';
 import 'tmux_tab.dart';
 
-/// Chat view of a Claude Code or Antigravity session. Reads the session file on
+/// Chat view of a Claude Code, Codex or Antigravity session. Reads the session file on
 /// the server and types messages into the tmux pane the agent runs in, so the
 /// terminal, Remote Control and this tab all share one conversation.
 class ChatTab extends StatefulWidget {
@@ -351,7 +351,11 @@ class _ChatTabState extends State<ChatTab>
   static String _displayName(LiveAgent a) =>
       a.name.isNotEmpty ? a.name : '${a.provider} ${a.sessionId.split('-').first}';
 
-  static String _agentLabel(String provider) => provider == 'agy' ? 'Antigravity' : 'Claude';
+  static String _agentLabel(String provider) => switch (provider) {
+    'agy' => 'Antigravity',
+    'codex' => 'Codex',
+    _ => 'Claude',
+  };
 
   static (String, Color) _statusOf(LiveAgent? a) => switch (a?.status) {
         null => ('Not running', Colors.grey),
@@ -361,39 +365,113 @@ class _ChatTabState extends State<ChatTab>
         _ => ('Running', Colors.teal),
       };
 
+  Widget _startPanel({required bool connected}) {
+    final colors = Theme.of(context).colorScheme;
+    final connecting = !connected && (_state.isConnecting || _state.isReconnecting);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        CircleAvatar(
+          radius: 32,
+          backgroundColor: colors.onSurface.withValues(alpha: 0.06),
+          child: Icon(connected ? Icons.forum_outlined : Icons.dns_outlined,
+              size: 30, color: colors.onSurface),
+        ),
+        const SizedBox(height: 20),
+        Text(connected ? 'No running sessions' : connecting ? 'Connecting…' : 'Connect to a server',
+            textAlign: TextAlign.center, style: Theme.of(context).textTheme.titleLarge),
+        const SizedBox(height: 8),
+        Text(connected
+            ? 'Start a new agent or open a conversation from your history.'
+            : 'Use SSH to chat with Claude, Codex or Antigravity on your server.',
+            textAlign: TextAlign.center, style: TextStyle(height: 1.5, color: colors.onSurfaceVariant)),
+        const SizedBox(height: 20),
+        if (connecting)
+          const CircularProgressIndicator()
+        else
+          FilledButton.icon(
+            onPressed: connected
+                ? () => _state.setHomeTab(AppState.agentTabIndex)
+                : () => ConnectionButton.open(context),
+            icon: Icon(connected ? Icons.smart_toy_outlined : Icons.link),
+            label: Text(connected ? 'Open agents' : 'Connect'),
+          ),
+      ]),
+    );
+  }
+
   Widget _buildList() {
     if (!_listLoaded) return const Center(child: CircularProgressIndicator());
+    final colors = Theme.of(context).colorScheme;
     return RefreshIndicator(
       onRefresh: _refreshList,
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.symmetric(vertical: 8),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
           if (_live.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(32),
-              child: Text(
-                'No agent session is running on this server.\n\n'
-                'Start one in the AGENT tab, or tap a past session there and choose "Open chat".',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.grey),
+            _startPanel(connected: true)
+          else ...[
+            Row(children: [
+              Expanded(child: Text('Running sessions (${_live.length})',
+                  style: const TextStyle(fontWeight: FontWeight.w600))),
+              TextButton.icon(
+                onPressed: () => _state.setHomeTab(AppState.agentTabIndex),
+                icon: const Icon(Icons.history, size: 18),
+                label: const Text('History'),
+                style: TextButton.styleFrom(foregroundColor: colors.onSurface),
               ),
-            ),
-          for (final a in _live)
-            ListTile(
-              leading: Icon(Icons.circle, size: 12, color: _statusOf(a).$2),
-              minLeadingWidth: 12,
-              title: Text(_displayName(a), maxLines: 1, overflow: TextOverflow.ellipsis),
-              subtitle: Text(
-                '${_agentLabel(a.provider)} · ${_statusOf(a).$1} · ${a.paneId == null ? 'read-only, not in tmux' : a.tmuxSession}\n${a.cwd}',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12, color: Colors.grey),
-              ),
-              isThreeLine: true,
-              onTap: () => _open(a.sessionId, _displayName(a), provider: a.provider, agent: a),
-            ),
+            ]),
+            for (final a in _live) _sessionCard(a),
+          ],
         ],
+      ),
+    );
+  }
+
+  Widget _sessionCard(LiveAgent a) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final (status, color) = _statusOf(a);
+    final detail = TextStyle(fontSize: 12, color: colors.onSurfaceVariant);
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      color: theme.brightness == Brightness.dark ? AppTheme.surfaceDark : Colors.white,
+      elevation: 0,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+          side: BorderSide(color: theme.brightness == Brightness.dark ? AppTheme.borderDark : AppTheme.borderLight),
+          borderRadius: BorderRadius.circular(16)),
+      child: InkWell(
+        onTap: () => _open(a.sessionId, _displayName(a), provider: a.provider, agent: a),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Expanded(child: Text(_agentLabel(a.provider), overflow: TextOverflow.ellipsis,
+                  style: detail.copyWith(fontWeight: FontWeight.w600))),
+              Icon(Icons.circle, size: 9, color: color),
+              const SizedBox(width: 6),
+              ConstrainedBox(constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.45),
+                  child: Text(status, style: detail, maxLines: 1, overflow: TextOverflow.ellipsis)),
+            ]),
+            const SizedBox(height: 8),
+            Text(_displayName(a), maxLines: 2, overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 8),
+            Row(children: [
+              Icon(Icons.folder_outlined, size: 15, color: colors.onSurfaceVariant),
+              const SizedBox(width: 5),
+              Expanded(child: Text(a.cwd, maxLines: 1, overflow: TextOverflow.ellipsis, style: detail)),
+              const SizedBox(width: 8),
+              Icon(a.paneId == null ? Icons.lock_outline : Icons.terminal, size: 15, color: colors.onSurfaceVariant),
+              const SizedBox(width: 5),
+              ConstrainedBox(constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.26),
+                  child: Text(a.paneId == null ? 'Read-only' : a.tmuxSession ?? 'tmux',
+                  maxLines: 1, overflow: TextOverflow.ellipsis, style: detail)),
+            ]),
+          ]),
+        ),
       ),
     );
   }
@@ -543,7 +621,7 @@ class _ChatTabState extends State<ChatTab>
     } else if (a == null) {
       text = 'Not running, so this is read-only. Start it in the AGENT tab to continue.';
     } else if (a.paneId == null) {
-      text = 'Running outside tmux, so messages can\'t be sent from here.';
+      text = _provider == 'codex' ? 'No matching Codex pane found. This chat is read-only.' : 'Running outside tmux, so messages can\'t be sent from here.';
     } else if (a.status == 'waiting') {
       text = '${_agentLabel(_provider)} needs an answer${a.waitingFor.isEmpty ? '' : ' (${a.waitingFor})'}.';
     } else {
@@ -622,7 +700,14 @@ class _ChatTabState extends State<ChatTab>
             decoration: InputDecoration(
               hintText: a?.status == 'busy' ? 'Queue a message' : 'Message ${_agentLabel(_provider)}',
               contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              border: OutlineInputBorder(borderRadius: BorderRadius.circular(24)),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(24),
+                borderSide: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(24),
+                borderSide: BorderSide(color: Theme.of(context).colorScheme.primary, width: 2),
+              ),
             ),
           ),
         ),
@@ -690,7 +775,8 @@ class _ChatTabState extends State<ChatTab>
             ? Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(_title.isEmpty ? _agentLabel(_provider) : _title,
                     maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16)),
-                Text(status.$1, style: TextStyle(fontSize: 12, color: status.$2)),
+                Text('${_agentLabel(_provider)} · ${status.$1}', maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
               ])
             : const Text('Chat'),
         actions: [
@@ -705,7 +791,7 @@ class _ChatTabState extends State<ChatTab>
         ],
       ),
       body: !state.isConnected
-          ? const Center(child: Text('Not connected', style: TextStyle(color: Colors.grey)))
+          ? Center(child: SingleChildScrollView(child: _startPanel(connected: false)))
           : !open
               ? Column(children: [
                   if (_error != null) _buildBanner(),

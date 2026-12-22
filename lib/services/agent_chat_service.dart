@@ -1,7 +1,8 @@
 import 'dart:convert';
+import 'codex_script.dart';
 import '../models/agent_prompt.dart';
 
-/// A Claude Code or Antigravity (agy) process running on the server.
+/// A Claude Code, Codex or Antigravity (agy) process running on the server.
 class LiveAgent {
   /// `claude` or `agy`.
   final String provider;
@@ -59,7 +60,7 @@ class AgentUpdate {
 }
 
 /// Reads and drives agent sessions with plain shell commands. Scripts must run
-/// on Linux and macOS (bash 3.2, BSD tools); Antigravity also needs python3.
+/// on Linux and macOS (bash 3.2, BSD tools); Codex and Antigravity also need python3.
 class AgentChatService {
   /// Runs a bash script on the server and returns its stdout.
   final Future<String> Function(String script) run;
@@ -238,6 +239,8 @@ for f in "\$HOME"/.claude/sessions/*.json; do
   load "\$p" && emit "\$p"
 done
 emit_agy
+$codexScript
+codex_sessions list
 )''');
     return const LineSplitter().convert(out).map(parseAgent).whereType<LiveAgent>().toList();
   }
@@ -271,6 +274,12 @@ emit_agy
   /// file after byte [offset]. With no [offset], the last [tailBytes].
   Future<AgentUpdate> poll(String sessionId,
       {String provider = 'claude', String? pid, int? offset, int tailBytes = 0}) async {
+    if (provider == 'codex') {
+      final out = await run('''($codexScript
+codex_sessions read ${_sq(sessionId)} "${offset ?? ''}" $tailBytes ${_sq(pid ?? '')}
+)''');
+      return _parseUpdate(out, sessionId);
+    }
     if (provider == 'agy') {
       final out = await run('''($_functions
 ${pid == null ? '' : 'emit_agy ${_sq(pid)} dialog'}
@@ -326,7 +335,15 @@ range | LC_ALL=C grep -E '"type":"(user|assistant|queued_command)"|"subtype":"co
 
   /// Re-checks everything on the server right before typing: the pane must
   /// still hold this very process and session.
-  static String _target(LiveAgent a) => a.isAgy ? _agyTarget(a) : _claudeTarget(a);
+  static String _target(LiveAgent a) => switch (a.provider) {
+    'codex' => '''$codexScript
+P=${_sq(a.paneId ?? '')}
+status() { codex_sessions status ${_sq(a.sessionId)} ${_sq(a.pid)} "\$P"; }
+ready() { case "\$(status)" in idle|busy) return 0;; *) return 1;; esac; }
+''',
+    'agy' => _agyTarget(a),
+    _ => _claudeTarget(a),
+  };
 
   static String _agyTarget(LiveAgent a) => '''
 [ "\$(agy list ${_sq(a.pid)} | wc -l)" -le 1 ] || { echo "@@ERR This agy has several conversations loaded. Open it in tmux"; exit 0; }
@@ -364,7 +381,7 @@ case "\$(status)" in idle|busy) ;;
 ready || { echo "@@ERR A menu or prompt is open. Open it in tmux first"; exit 0; }
 $type || { echo "@@ERR tmux refused the text"; exit 0; }
 sleep 0.4
-if [ "\$(status)" = waiting ]${slash ? '' : ' || ! ready'}; then echo "@@ERR A prompt opened meanwhile. Text not submitted"; exit 0; fi
+if [ "\$(status)" = waiting ]${slash && a.provider != 'codex' ? '' : ' || ! ready'}; then echo "@@ERR A prompt opened meanwhile. Text not submitted"; exit 0; fi
 tmux send-keys -t "\$P" Enter && echo @@OK
 )''');
     return _result(out);

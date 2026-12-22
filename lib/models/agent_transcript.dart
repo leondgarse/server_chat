@@ -35,7 +35,7 @@ class ToolCall extends ChatItem {
   /// One-line summary for the collapsed card.
   String get summary {
     for (final key in const [
-      'toolSummary', 'CommandLine', 'description', 'command', 'file_path', 'notebook_path', 'pattern',
+      'toolSummary', 'CommandLine', 'description', 'command', 'cmd', 'file_path', 'notebook_path', 'pattern',
       'query', 'url', 'skill', 'prompt',
     ]) {
       final v = _str(key).replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -91,6 +91,13 @@ class AgentTranscript {
     final uuid = j['uuid'];
     if (uuid is String && !_seen.add(uuid)) return;
     switch (j['type']) {
+      case 'codex_message':
+        final text = j['text'] as String;
+        items.add(j['role'] == 'user' ? UserMessage(text) : AssistantMessage(text));
+      case 'codex_interrupted':
+        items.add(ChatNote('Interrupted'));
+      case 'codex_tool':
+        _codexTool(j['payload']);
       case 'system':
         if (j['subtype'] == 'compact_boundary') items.add(ChatNote('Conversation compacted'));
       case 'attachment':
@@ -135,6 +142,23 @@ class AgentTranscript {
     }
   }
 
+  void _codexTool(Map<String, dynamic> payload) {
+    final id = payload['call_id'];
+    if (id is! String) return;
+    if (payload.containsKey('output')) {
+      final output = payload['output'] as String;
+      final tool = _tools.remove(id);
+      tool?.result = output;
+      tool?.isError = RegExp(r'(?:Process exited with code |Exit code: )[1-9]').hasMatch(output);
+      return;
+    }
+    final args = _decodeArg(payload['arguments'] ?? payload['input']);
+    final call = ToolCall(payload['name'] ?? 'tool',
+        args is Map<String, dynamic> ? args : {'input': args});
+    _tools[id] = call;
+    items.add(call);
+  }
+
   void _agyRecord(Map<String, dynamic> j) {
     final content = (j['content'] as String? ?? '').trim();
     final status = j['status'];
@@ -153,7 +177,7 @@ class AgentTranscript {
           final args = c['args'];
           final call = ToolCall(c['name'] as String? ?? 'tool', {
             if (args is Map)
-              for (final e in args.entries) '${e.key}': _agyArg(e.value),
+              for (final e in args.entries) '${e.key}': _decodeArg(e.value),
           });
           _agyCalls.add(call);
           items.add(call);
@@ -169,7 +193,7 @@ class AgentTranscript {
   }
 
   /// Argument values are themselves JSON-encoded (`"\"ls\""`).
-  static Object? _agyArg(Object? v) {
+  static Object? _decodeArg(Object? v) {
     if (v is! String) return v;
     try {
       return jsonDecode(v);

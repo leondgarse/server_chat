@@ -1,11 +1,11 @@
 # TermiConnect
 
-A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sessions, terminal commands, tmux, and remote file editing.
+A Flutter SSH client for Android/Linux with a chat-style UX for coding agent sessions, terminal commands, tmux, and remote file editing.
 
 ## Features
 
 ### Chat Tab
-- Chat view of Claude Code and Antigravity sessions on the server: messages, Markdown replies, expandable tool cards
+- Chat view of Claude Code, Codex and Antigravity sessions on the server: messages, Markdown replies, expandable tool cards
 - Lists running sessions; past ones open read-only from the Agent tab ("Open chat")
 - Send or queue messages and stop the current turn (the session must run inside tmux)
 - Answer permission prompts and single-choice questions with buttons; "Open in tmux" for anything else
@@ -27,10 +27,11 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 
 ### Agent Tab
 - Lists [Claude Code](https://github.com/anthropics/claude-code) (`~/.claude/projects/<encoded-path>/*.jsonl`) and **Antigravity CLI (`agy`)** (`~/.gemini/antigravity-cli/conversation_summaries.db`) history sessions for the current directory, newest first, with title, age, message count and size
+- **Codex** history comes from `$CODEX_HOME/sessions` (default `~/.codex/sessions`). Choose **New → Codex** or **Resume Codex in tmux** to run `codex` or `codex resume <id>`. Attach to the pane for initial setup, approvals and the first prompt of a new session. CHAT can send and interrupt once a matching live pane is found. Shared daemon sessions need a unique matching pane title and directory. Unmatched sessions stay read-only.
 - Tap a session → **Start in Remote Control**: runs `claude --resume <id> --remote-control` (`crc-<id8>`) or `agy --conversation <id> --remote-control` (`arc-<id8>`) in a detached tmux session, so it keeps running after the app disconnects
 - **New** starts a fresh `claude --remote-control [name]` or `agy --remote-control` session in the current directory
 - Running RC sessions show an `RC` badge; open them to see the live pane output + session URL, attach the terminal (to answer trust / enable prompts), or stop them
-- Settings: custom `claude` and `agy` commands (alias / function / path) and optional `--dangerously-skip-permissions`
+- Settings: custom `claude`, `codex` and `agy` commands (alias / function / path). The optional `--dangerously-skip-permissions` applies only to Claude and agy.
 - Folder picker for working directory; automatically follows the shared current path
 
 ### Tmux Tab
@@ -66,7 +67,7 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 
 All editing/execution tabs share a single working-directory state (`AppState.currentPath`):
 - **Files** — path field follows it automatically (unless a file is already open)
-- **Claude** — lists history sessions of the current path (reloads when the path changes)
+- **Agent** — lists history sessions of the current path (reloads when the path changes)
 
 ## Special Keys Bar
 
@@ -92,12 +93,12 @@ lib/
 │   ├── app_state.dart               # ChangeNotifier: SSH, theme, current path, auto-reconnect
 │   └── chat_message.dart
 ├── screens/
-│   ├── home_screen.dart             # Bottom nav (Chat/Files/PTY/Agent/Tmux) + auto-connect
+│   ├── home_screen.dart             # Bottom nav (Files/PTY/Chat/Agent/Tmux) + auto-connect
 │   ├── connect_tab.dart             # SSH form, profiles, local tunnels
-│   ├── chat_tab.dart                # Chat view of Claude Code / agy sessions
+│   ├── chat_tab.dart                # Chat view of Claude Code / Codex / agy sessions
 │   ├── pty_tab.dart                 # Persistent PTY shell tab
 │   ├── tmux_tab.dart                # Tmux tree view + full xterm session
-│   ├── claude_tab.dart              # Claude history sessions + Remote Control launcher
+│   ├── claude_tab.dart              # Agent history and tmux launcher
 │   ├── file_edit_tab.dart           # Remote file editor
 ├── services/
 │   ├── ssh_service.dart             # dartssh2 wrapper (exec, shell, SFTP, keepalive, tunnels, persistent shell)
@@ -150,6 +151,7 @@ Defined in `DESIGN.md`. Summary:
 
 ## Known Limitations
 
+- Codex history and chat require Python 3 on the SSH server. Live discovery uses /proc on Linux or lsof on macOS.
 - Claude Remote Control requires a claude.ai subscription login on the server and `tmux` installed
 - Tmux terminal sizing requires the SSH handshake to complete after the first layout frame; initial render may briefly show default 80×25 before correct resize
 - Large file edits load the entire file into memory
