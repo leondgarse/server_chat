@@ -73,11 +73,16 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Session another tab asked the Chat tab to open; `serial` tells repeated
   /// requests for the same session apart.
-  ({int serial, String sessionId, String title})? _chatRequest;
-  ({int serial, String sessionId, String title})? get chatRequest => _chatRequest;
+  ({int serial, String sessionId, String title, String provider})? _chatRequest;
+  ({int serial, String sessionId, String title, String provider})? get chatRequest => _chatRequest;
 
-  void openChat(String sessionId, String title) {
-    _chatRequest = (serial: (_chatRequest?.serial ?? 0) + 1, sessionId: sessionId, title: title);
+  void openChat(String sessionId, String title, {String provider = 'claude'}) {
+    _chatRequest = (
+      serial: (_chatRequest?.serial ?? 0) + 1,
+      sessionId: sessionId,
+      title: title,
+      provider: provider,
+    );
     setHomeTab(chatTabIndex);
   }
 

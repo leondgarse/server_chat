@@ -14,7 +14,7 @@ server_chat/              # Flutter app root (main codebase)
 │   ├── screens/
 │   │   ├── home_screen.dart         # Bottom nav: Chat / Files / PTY / Agent / Tmux + auto-connect
 │   │   ├── connect_tab.dart         # SSH form + saved profiles + local port tunnels
-│   │   ├── chat_tab.dart            # Chat view of Claude Code sessions
+│   │   ├── chat_tab.dart            # Chat view of Claude Code / agy sessions
 │   │   ├── pty_tab.dart             # Persistent PTY shell tab (xterm, AutomaticKeepAlive)
 │   │   ├── tmux_tab.dart            # Tmux session tree + pane overview + xterm attach
 │   │   ├── claude_tab.dart          # Agent (Claude / Antigravity) history sessions → Remote Control (tmux)
@@ -83,12 +83,14 @@ The Files and Agent tabs share `AppState.currentPath`:
 - `ThemeSwitchButton` widget in every AppBar cycles: Light → Dark → System → Light
 
 ### Chat Tab (`chat_tab.dart`, `agent_chat_service.dart`, `agent_transcript.dart`)
-- Claude Code only (agy conversations are `.db` files). Reads `~/.claude/projects/*/<id>.jsonl`, types into the tmux pane that hosts the process. Replies appear per finished block, there is no token streaming
+- Claude Code and Antigravity (agy). Reads the session file, types into the tmux pane that hosts the process. Replies appear per finished block, there is no token streaming
 - `poll()` returns the process state + whole lines appended after a byte offset (1s busy, 2.5s idle, only while the tab is visible). Irrelevant records, inline images and signatures are stripped on the server
 - Status comes from `~/.claude/sessions/<pid>.json`: `idle` / `busy` / `waiting` (+ `waitingFor`). **A pending permission prompt is NOT in the transcript**, only `waiting`
 - **Never send Enter while `waiting`**: it accepts the highlighted answer ("1. Yes"). `send()` re-checks pid start time, session id, pane ancestry and status on the server, and the status once more between paste and Enter
 - `stop()` = Escape, then `C-u` ×60: an early interrupt puts the prompt back into Claude's input box, where the next message would be appended to it. A queued message may start right after the Escape
 - `/clear` / `/resume` in the terminal changes the pid's `sessionId`; the tab follows it
+- **agy** (needs python3 on the server): transcript = `brain/<cid>/.system_generated/logs/transcript_full.jsonl` (`transcript.jsonl` has cut-off fields); results carry no call id and follow their calls in order. pid ↔ conversation = open `presence/<cid>.lock` (`/proc/*/fd`, else `lsof -c agy`)
+- **agy status**: `conversation_summaries.db` `status`, but starting another agy blanks that column for all rows until their next turn → fall back to the last row of `steps` in `conversations/<cid>.db`. Permission prompt = a `steps` row with `status = 9`. Undocumented (seen in agy 1.6.1), so `send()` also requires the input box on screen (`box()`: a `>` line between two full-width rules with ≤3 lines below; permission prompts replace it, pickers open a panel below it). A second Escape opens agy's rewind picker, so `stop()` sends one
 - Scripts must work on Linux and macOS (`/proc` or `ps -o lstart=` in UTC for `procStart`) and run in a subshell so `exit` is safe
 - Opened from Agent via `AppState.openChat(id, title)`; the tab index lives in `AppState.homeTab`
 

@@ -34,6 +34,24 @@ void main() {
     expect(added.single.text, 'wait');
   });
 
+  test('Antigravity records: results follow their calls in order', () {
+    final t = AgentTranscript();
+    String step(int i, String type, Map<String, dynamic> extra) =>
+        '${jsonEncode({'step_index': i, 'type': type, 'status': 'DONE', ...extra})}\n';
+    t.add(step(0, 'USER_INPUT', {'content': '<USER_REQUEST>\nhi\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>'}));
+    t.add(step(1, 'PLANNER_RESPONSE', {'content': 'Sure', 'tool_calls': [
+      {'name': 'run_command', 'args': {'CommandLine': '"ls"'}},
+      {'name': 'run_command', 'args': {'CommandLine': '"false"'}},
+    ]}));
+    t.add(step(2, 'GENERIC', {'content': 'Created At: 1\nCompleted At: 2\nfiles', 'exit_code': 0}));
+    t.add(step(3, 'GENERIC', {'content': 'Created At: 1\nbad', 'exit_code': 1}));
+    expect((t.items[0] as UserMessage).text, 'hi');
+    expect((t.items[1] as AssistantMessage).text, 'Sure');
+    final a = t.items[2] as ToolCall, b = t.items[3] as ToolCall;
+    expect([a.detail, a.result, a.isError], ['ls', 'files', false]);
+    expect([b.detail, b.result, b.isError], ['false', 'bad', true]);
+  });
+
   test('harness records become notes', () {
     final t = AgentTranscript();
     t.add(rec('user', '<command-name>/compact</command-name><command-args>now</command-args>'));

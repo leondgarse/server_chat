@@ -5,10 +5,10 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 ## Features
 
 ### Chat Tab
-- Chat view of Claude Code sessions on the server: messages, Markdown replies, expandable tool cards
+- Chat view of Claude Code and Antigravity sessions on the server: messages, Markdown replies, expandable tool cards
 - Lists running sessions; past ones open read-only from the Agent tab ("Open chat")
 - Send or queue messages and stop the current turn (the session must run inside tmux)
-- When Claude asks for permission, "Open in tmux" jumps to the prompt to answer it
+- When the agent asks for permission, "Open in tmux" jumps to the prompt to answer it
 
 ### PTY Tab
 - Persistent full-screen `bash` shell using xterm terminal emulator
@@ -93,7 +93,7 @@ lib/
 ├── screens/
 │   ├── home_screen.dart             # Bottom nav (Chat/Files/PTY/Agent/Tmux) + auto-connect
 │   ├── connect_tab.dart             # SSH form, profiles, local tunnels
-│   ├── chat_tab.dart                # Chat view of Claude Code sessions
+│   ├── chat_tab.dart                # Chat view of Claude Code / agy sessions
 │   ├── pty_tab.dart                 # Persistent PTY shell tab
 │   ├── tmux_tab.dart                # Tmux tree view + full xterm session
 │   ├── claude_tab.dart              # Claude history sessions + Remote Control launcher

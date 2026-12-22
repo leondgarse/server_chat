@@ -11,9 +11,9 @@ import '../widgets/connection_button.dart';
 import '../widgets/theme_switch_button.dart';
 import 'tmux_tab.dart';
 
-/// Chat view of a Claude Code session. Reads the session file on the server
-/// and types messages into the tmux pane Claude runs in, so the terminal, the
-/// Claude app (Remote Control) and this tab all share one conversation.
+/// Chat view of a Claude Code or Antigravity session. Reads the session file on
+/// the server and types messages into the tmux pane the agent runs in, so the
+/// terminal, Remote Control and this tab all share one conversation.
 class ChatTab extends StatefulWidget {
   const ChatTab({super.key});
 
@@ -43,12 +43,14 @@ class _ChatTabState extends State<ChatTab>
   // Open session.
   String? _sessionId;
   String _title = '';
+  String _provider = 'claude';
   LiveAgent? _agent;
   AgentTranscript _transcript = AgentTranscript();
   int? _offset;
   int _start = 0;
   int _tail = _initialTail;
   bool _loadingEarlier = false;
+  bool _noTranscript = false;
 
   /// Bumped when another session is opened, so late replies are dropped.
   int _generation = 0;
@@ -160,19 +162,20 @@ class _ChatTabState extends State<ChatTab>
     final id = _sessionId;
     if (id == null) return;
     final generation = _generation;
-    final update = await _service.poll(id, pid: _agent?.pid, offset: _offset, tailBytes: _tail);
+    final update = await _service.poll(id, provider: _provider, pid: _agent?.pid, offset: _offset, tailBytes: _tail);
     if (!mounted || generation != _generation) return;
 
     final agent = update.agent;
     if (agent != null && agent.sessionId != id) {
       // /clear or /resume in the terminal: same process, new session file.
-      _open(agent.sessionId, agent.name, agent: agent);
+      _open(agent.sessionId, agent.name, provider: agent.provider, agent: agent);
       return;
     }
     setState(() {
       _agent = agent;
       if (agent != null && agent.name.isNotEmpty) _title = agent.name;
       final chunk = update.chunk;
+      _noTranscript = chunk == null && _offset == null;
       if (chunk == null) return;
       if (_offset == null || chunk.start != _offset) {
         _transcript = AgentTranscript();
@@ -192,11 +195,13 @@ class _ChatTabState extends State<ChatTab>
 
   // ─── Actions ───────────────────────────────────────────────────────────────
 
-  void _open(String id, String title, {LiveAgent? agent}) {
+  void _open(String id, String title, {required String provider, LiveAgent? agent}) {
     setState(() {
       _generation++;
       _sessionId = id;
       _title = title;
+      _provider = provider;
+      _noTranscript = false;
       _agent = agent ?? _agentFor(id);
       _transcript = AgentTranscript();
       _offset = null;
@@ -302,7 +307,9 @@ class _ChatTabState extends State<ChatTab>
   // ─── UI ────────────────────────────────────────────────────────────────────
 
   static String _displayName(LiveAgent a) =>
-      a.name.isNotEmpty ? a.name : 'claude ${a.sessionId.split('-').first}';
+      a.name.isNotEmpty ? a.name : '${a.provider} ${a.sessionId.split('-').first}';
+
+  static String _agentLabel(String provider) => provider == 'agy' ? 'Antigravity' : 'Claude';
 
   static (String, Color) _statusOf(LiveAgent? a) => switch (a?.status) {
         null => ('Not running', Colors.grey),
@@ -324,7 +331,7 @@ class _ChatTabState extends State<ChatTab>
             const Padding(
               padding: EdgeInsets.all(32),
               child: Text(
-                'No Claude session is running on this server.\n\n'
+                'No agent session is running on this server.\n\n'
                 'Start one in the AGENT tab, or tap a past session there and choose "Open chat".',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.grey),
@@ -336,13 +343,13 @@ class _ChatTabState extends State<ChatTab>
               minLeadingWidth: 12,
               title: Text(_displayName(a), maxLines: 1, overflow: TextOverflow.ellipsis),
               subtitle: Text(
-                '${_statusOf(a).$1} · ${a.paneId == null ? 'read-only, not in tmux' : a.tmuxSession}\n${a.cwd}',
+                '${_agentLabel(a.provider)} · ${_statusOf(a).$1} · ${a.paneId == null ? 'read-only, not in tmux' : a.tmuxSession}\n${a.cwd}',
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 12, color: Colors.grey),
               ),
               isThreeLine: true,
-              onTap: () => _open(a.sessionId, _displayName(a), agent: a),
+              onTap: () => _open(a.sessionId, _displayName(a), provider: a.provider, agent: a),
             ),
         ],
       ),
@@ -389,6 +396,13 @@ class _ChatTabState extends State<ChatTab>
   }
 
   Widget _buildTop() {
+    if (_noTranscript) {
+      return const Padding(
+        padding: EdgeInsets.all(32),
+        child: Text('No conversation file found on the server yet',
+            textAlign: TextAlign.center, style: TextStyle(color: Colors.grey)),
+      );
+    }
     if (_offset == null || _loadingEarlier) {
       return const Padding(
         padding: EdgeInsets.all(24),
@@ -489,7 +503,7 @@ class _ChatTabState extends State<ChatTab>
     } else if (a.paneId == null) {
       text = 'Running outside tmux, so messages can\'t be sent from here.';
     } else if (a.status == 'waiting') {
-      text = 'Claude needs an answer${a.waitingFor.isEmpty ? '' : ' (${a.waitingFor})'}.';
+      text = '${_agentLabel(_provider)} needs an answer${a.waitingFor.isEmpty ? '' : ' (${a.waitingFor})'}.';
     } else {
       return const SizedBox.shrink();
     }
@@ -524,7 +538,7 @@ class _ChatTabState extends State<ChatTab>
             maxLines: 6,
             keyboardType: TextInputType.multiline,
             decoration: InputDecoration(
-              hintText: a?.status == 'busy' ? 'Queue a message' : 'Message Claude',
+              hintText: a?.status == 'busy' ? 'Queue a message' : 'Message ${_agentLabel(_provider)}',
               contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               border: OutlineInputBorder(borderRadius: BorderRadius.circular(24)),
             ),
@@ -569,7 +583,7 @@ class _ChatTabState extends State<ChatTab>
     if (request != null && request.serial != _seenRequest) {
       _seenRequest = request.serial;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _open(request.sessionId, request.title);
+        if (mounted) _open(request.sessionId, request.title, provider: request.provider);
       });
     }
     if (_visible && !_polling && !(_timer?.isActive ?? false)) _schedule(Duration.zero);
@@ -592,7 +606,7 @@ class _ChatTabState extends State<ChatTab>
         titleSpacing: open ? 0 : null,
         title: open
             ? Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(_title.isEmpty ? 'Claude' : _title,
+                Text(_title.isEmpty ? _agentLabel(_provider) : _title,
                     maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16)),
                 Text(status.$1, style: TextStyle(fontSize: 12, color: status.$2)),
               ])

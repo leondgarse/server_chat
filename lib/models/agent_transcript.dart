@@ -23,7 +23,7 @@ class ToolCall extends ChatItem {
   final String name;
   final Map<String, dynamic> input;
 
-  /// Null until the matching `tool_result` record arrives.
+  /// Null until the matching result record arrives.
   String? result;
   bool isError = false;
   ToolCall(this.name, this.input);
@@ -35,7 +35,7 @@ class ToolCall extends ChatItem {
   /// One-line summary for the collapsed card.
   String get summary {
     for (final key in const [
-      'description', 'command', 'file_path', 'notebook_path', 'pattern',
+      'toolSummary', 'CommandLine', 'description', 'command', 'file_path', 'notebook_path', 'pattern',
       'query', 'url', 'skill', 'prompt',
     ]) {
       final v = _str(key).replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -47,6 +47,7 @@ class ToolCall extends ChatItem {
   /// What the tool was asked to do, for the expanded card.
   String get detail {
     if (name == 'Bash') return _str('command');
+    if (name == 'run_command') return _str('CommandLine');
     if (name == 'Edit') {
       String mark(String key, String sign) =>
           _str(key).split('\n').map((l) => '$sign $l').join('\n');
@@ -57,13 +58,17 @@ class ToolCall extends ChatItem {
   }
 }
 
-/// Turns a Claude Code session file (`~/.claude/projects/<enc>/<id>.jsonl`)
-/// into [ChatItem]s. Fed incrementally, so a [ToolCall] is updated in place
+/// Turns a session file into [ChatItem]s: Claude Code's
+/// `~/.claude/projects/<enc>/<id>.jsonl` or Antigravity's
+/// `brain/<id>/.system_generated/logs/transcript_full.jsonl`. Fed incrementally, so a [ToolCall] is updated in place
 /// when its result shows up later.
 class AgentTranscript {
   final List<ChatItem> items = [];
   final Map<String, ToolCall> _tools = {};
   final Set<String> _seen = {};
+
+  /// Antigravity results carry no call id, they follow in call order.
+  final List<ToolCall> _agyCalls = [];
 
   /// Parses complete JSONL [lines]; returns the user messages they added.
   List<UserMessage> add(String lines) {
@@ -81,6 +86,7 @@ class AgentTranscript {
   }
 
   void _record(Map<String, dynamic> j) {
+    if (j.containsKey('step_index')) return _agyRecord(j);
     if (j['isSidechain'] == true || j['isMeta'] == true) return;
     final uuid = j['uuid'];
     if (uuid is String && !_seen.add(uuid)) return;
@@ -126,6 +132,49 @@ class AgentTranscript {
             items.add(call);
           }
         }
+    }
+  }
+
+  void _agyRecord(Map<String, dynamic> j) {
+    final content = (j['content'] as String? ?? '').trim();
+    final status = j['status'];
+    switch (j['type']) {
+      case 'USER_INPUT':
+        _userText(_tag(content, 'USER_REQUEST') ?? content);
+      case 'CHECKPOINT':
+        items.add(ChatNote('Conversation compacted'));
+      case 'PLANNER_RESPONSE':
+        if (content.isNotEmpty) items.add(AssistantMessage(content));
+        if (status == 'CANCELED') items.add(ChatNote('Interrupted'));
+        final calls = j['tool_calls'];
+        if (calls is! List) return;
+        _agyCalls.clear();
+        for (final c in calls.whereType<Map>()) {
+          final args = c['args'];
+          final call = ToolCall(c['name'] as String? ?? 'tool', {
+            if (args is Map)
+              for (final e in args.entries) '${e.key}': _agyArg(e.value),
+          });
+          _agyCalls.add(call);
+          items.add(call);
+        }
+      case 'GENERIC':
+        if (_agyCalls.isEmpty) return;
+        final exitCode = j['exit_code'];
+        _agyCalls.removeAt(0)
+          ..result = content.replaceFirst(
+              RegExp(r'^(?:(?:Created|Completed) At: .*(?:\n|$))+'), '').trim()
+          ..isError = status == 'ERROR' || status == 'CANCELED' || (exitCode is int && exitCode != 0);
+    }
+  }
+
+  /// Argument values are themselves JSON-encoded (`"\"ls\""`).
+  static Object? _agyArg(Object? v) {
+    if (v is! String) return v;
+    try {
+      return jsonDecode(v);
+    } catch (_) {
+      return v;
     }
   }
 
