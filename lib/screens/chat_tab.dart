@@ -1,0 +1,720 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:provider/provider.dart';
+import '../models/agent_transcript.dart';
+import '../models/app_state.dart';
+import '../services/agent_chat_service.dart';
+import '../utils/theme.dart';
+import '../widgets/connection_button.dart';
+import '../widgets/theme_switch_button.dart';
+import 'tmux_tab.dart';
+
+/// Chat view of a Claude Code session. Reads the session file on the server
+/// and types messages into the tmux pane Claude runs in, so the terminal, the
+/// Claude app (Remote Control) and this tab all share one conversation.
+class ChatTab extends StatefulWidget {
+  const ChatTab({super.key});
+
+  @override
+  State<ChatTab> createState() => _ChatTabState();
+}
+
+class _ChatTabState extends State<ChatTab>
+    with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
+  static const _initialTail = 512 * 1024;
+
+  final TextEditingController _input = TextEditingController();
+  final ScrollController _scroll = ScrollController();
+  late final AppState _state;
+  late final AgentChatService _service;
+  Timer? _timer;
+  bool _foreground = true;
+  bool _polling = false;
+  int? _connId;
+  int _seenRequest = 0;
+
+  // Session list.
+  List<LiveAgent> _live = [];
+  bool _listLoaded = false;
+  DateTime _lastList = DateTime(0);
+
+  // Open session.
+  String? _sessionId;
+  String _title = '';
+  LiveAgent? _agent;
+  AgentTranscript _transcript = AgentTranscript();
+  int? _offset;
+  int _start = 0;
+  int _tail = _initialTail;
+  bool _loadingEarlier = false;
+
+  /// Bumped when another session is opened, so late replies are dropped.
+  int _generation = 0;
+  final List<String> _pending = [];
+  bool _sending = false;
+  bool _stopping = false;
+  String? _error;
+
+  /// Item count when the user scrolled up. Newer items stay hidden until they
+  /// return to the bottom, so the text being read doesn't move.
+  int? _frozenAt;
+
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  void initState() {
+    super.initState();
+    _state = Provider.of<AppState>(context, listen: false);
+    // Fast channel, not the shared persistent shell: sending waits on purpose
+    // and transcripts can be large, both would stall tmux scrolling.
+    _service = AgentChatService(_state.sshService.executeCommandFast);
+    WidgetsBinding.instance.addObserver(this);
+    _scroll.addListener(_onScroll);
+    _schedule(Duration.zero);
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _input.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
+    if (_foreground) _schedule(Duration.zero);
+  }
+
+  void _onScroll() {
+    final up = _scroll.hasClients && _scroll.position.pixels > 80;
+    if (up == (_frozenAt != null)) return;
+    setState(() => _frozenAt = up ? _transcript.items.length : null);
+  }
+
+  void _jumpToBottom() {
+    setState(() => _frozenAt = null);
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+  }
+
+  // ─── Polling ───────────────────────────────────────────────────────────────
+
+  bool get _visible => _foreground && _state.isConnected && _state.homeTab == AppState.chatTabIndex;
+
+  void _schedule(Duration delay) {
+    _timer?.cancel();
+    _timer = Timer(delay, _tick);
+  }
+
+  Future<void> _tick() async {
+    if (!mounted || _polling) return;
+    // While hidden nothing is scheduled; build() restarts the loop.
+    if (!_visible) return;
+    _polling = true;
+    try {
+      if (_sessionId == null) {
+        await _refreshList();
+      } else {
+        await _refreshSession();
+      }
+      if (mounted && _error != null) setState(() => _error = null);
+    } catch (e) {
+      if (mounted && _state.isConnected) setState(() => _error = '$e');
+    } finally {
+      _polling = false;
+      if (mounted) {
+        final fast = _agent != null && (_agent!.status == 'busy' || _pending.isNotEmpty);
+        _schedule(Duration(milliseconds: _sessionId == null ? 5000 : fast ? 1000 : 2500));
+      }
+    }
+  }
+
+  Future<void> _refreshList() async {
+    final conn = _state.connectionId;
+    final live = await _service.listLive();
+    if (!mounted || conn != _state.connectionId) return;
+    _lastList = DateTime.now();
+    setState(() {
+      _live = live..sort((a, b) => _displayName(a).compareTo(_displayName(b)));
+      _listLoaded = true;
+      if (_sessionId != null) _agent ??= _agentFor(_sessionId!);
+    });
+  }
+
+  LiveAgent? _agentFor(String id) {
+    final matches = _live.where((a) => a.sessionId == id);
+    // Two copies of a session: prefer the one that can be typed into.
+    return matches.where((a) => a.paneId != null).firstOrNull ?? matches.firstOrNull;
+  }
+
+  Future<void> _refreshSession() async {
+    // Not running (yet): look for it now and then, it may be started in AGENT.
+    if (_agent == null && DateTime.now().difference(_lastList).inSeconds > 6) {
+      await _refreshList();
+    }
+    final id = _sessionId;
+    if (id == null) return;
+    final generation = _generation;
+    final update = await _service.poll(id, pid: _agent?.pid, offset: _offset, tailBytes: _tail);
+    if (!mounted || generation != _generation) return;
+
+    final agent = update.agent;
+    if (agent != null && agent.sessionId != id) {
+      // /clear or /resume in the terminal: same process, new session file.
+      _open(agent.sessionId, agent.name, agent: agent);
+      return;
+    }
+    setState(() {
+      _agent = agent;
+      if (agent != null && agent.name.isNotEmpty) _title = agent.name;
+      final chunk = update.chunk;
+      if (chunk == null) return;
+      if (_offset == null || chunk.start != _offset) {
+        _transcript = AgentTranscript();
+        _start = chunk.start;
+        _frozenAt = null;
+      }
+      _offset = chunk.end;
+      _loadingEarlier = false;
+      for (final m in _transcript.add(chunk.lines)) {
+        final i = _pending.indexWhere((p) => _squash(m.text).contains(_squash(p)));
+        if (i >= 0) _pending.removeAt(i);
+      }
+    });
+  }
+
+  static String _squash(String s) => s.replaceAll(RegExp(r'\s+'), ' ').trim();
+
+  // ─── Actions ───────────────────────────────────────────────────────────────
+
+  void _open(String id, String title, {LiveAgent? agent}) {
+    setState(() {
+      _generation++;
+      _sessionId = id;
+      _title = title;
+      _agent = agent ?? _agentFor(id);
+      _transcript = AgentTranscript();
+      _offset = null;
+      _start = 0;
+      _tail = _initialTail;
+      _loadingEarlier = false;
+      _pending.clear();
+      _frozenAt = null;
+      _lastList = DateTime(0);
+    });
+    _schedule(Duration.zero);
+  }
+
+  void _close() {
+    setState(() {
+      _generation++;
+      _sessionId = null;
+      _agent = null;
+      _pending.clear();
+    });
+    _schedule(Duration.zero);
+  }
+
+  void _loadEarlier() {
+    setState(() {
+      _generation++;
+      _tail *= 4;
+      _offset = null;
+      _loadingEarlier = true;
+    });
+    _schedule(Duration.zero);
+  }
+
+  Future<void> _send() async {
+    final text = _input.text.trim();
+    final agent = _agent;
+    if (text.isEmpty || agent == null || _sending) return;
+    final generation = _generation;
+    setState(() => _sending = true);
+    String? error;
+    try {
+      error = await _service.send(agent, text);
+    } catch (e) {
+      error = '$e';
+    }
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      // On failure the text stays in the box so nothing is lost.
+      if (error != null) return;
+      if (_input.text.trim() == text) _input.clear();
+      // Slash commands don't come back as a normal message.
+      if (generation == _generation && !text.startsWith('/')) _pending.add(text);
+    });
+    if (error != null) {
+      _snack('Not sent: $error');
+    } else {
+      _jumpToBottom();
+      _schedule(const Duration(milliseconds: 300));
+    }
+  }
+
+  Future<void> _stop() async {
+    final agent = _agent;
+    if (agent == null || _stopping) return;
+    setState(() => _stopping = true);
+    String? error;
+    try {
+      error = await _service.stop(agent);
+    } catch (e) {
+      error = '$e';
+    }
+    if (!mounted) return;
+    setState(() {
+      _stopping = false;
+      if (error == null) _pending.clear();
+    });
+    if (error != null) _snack(error);
+    _schedule(Duration.zero);
+  }
+
+  void _openTmux() {
+    final a = _agent;
+    if (a?.tmuxSession == null) return;
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => TmuxSessionPage(
+        sessionName: a!.tmuxSession!,
+        state: _state,
+        initialWindowIndex: a.windowIndex,
+        initialPaneIdToFocus: a.paneId,
+      ),
+    ));
+  }
+
+  void _snack(String msg) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+
+  void _copy(String text, [String label = 'Copied']) {
+    Clipboard.setData(ClipboardData(text: text));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(label), duration: const Duration(seconds: 1)));
+  }
+
+  // ─── UI ────────────────────────────────────────────────────────────────────
+
+  static String _displayName(LiveAgent a) =>
+      a.name.isNotEmpty ? a.name : 'claude ${a.sessionId.split('-').first}';
+
+  static (String, Color) _statusOf(LiveAgent? a) => switch (a?.status) {
+        null => ('Not running', Colors.grey),
+        'busy' => ('Working…', Colors.orange),
+        'waiting' => ('Needs an answer', Colors.red),
+        'idle' => ('Ready', Colors.green),
+        _ => ('Running', Colors.teal),
+      };
+
+  Widget _buildList() {
+    if (!_listLoaded) return const Center(child: CircularProgressIndicator());
+    return RefreshIndicator(
+      onRefresh: _refreshList,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        children: [
+          if (_live.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(32),
+              child: Text(
+                'No Claude session is running on this server.\n\n'
+                'Start one in the AGENT tab, or tap a past session there and choose "Open chat".',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.grey),
+              ),
+            ),
+          for (final a in _live)
+            ListTile(
+              leading: Icon(Icons.circle, size: 12, color: _statusOf(a).$2),
+              minLeadingWidth: 12,
+              title: Text(_displayName(a), maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: Text(
+                '${_statusOf(a).$1} · ${a.paneId == null ? 'read-only, not in tmux' : a.tmuxSession}\n${a.cwd}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+              isThreeLine: true,
+              onTap: () => _open(a.sessionId, _displayName(a), agent: a),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChat() {
+    final all = _transcript.items;
+    final shown = _frozenAt == null || _frozenAt! > all.length ? all.length : _frozenAt!;
+    final pending = _frozenAt == null ? _pending : const <String>[];
+    final hidden = all.length - shown;
+    // Reversed list: index 0 is the newest entry at the bottom.
+    final count = pending.length + shown + 1;
+    return Stack(children: [
+      ListView.builder(
+        controller: _scroll,
+        reverse: true,
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        itemCount: count,
+        itemBuilder: (context, i) {
+          if (i < pending.length) return _userBubble(pending[pending.length - 1 - i], pending: true);
+          final index = shown - 1 - (i - pending.length);
+          if (index >= 0) {
+            final item = all[index];
+            return KeyedSubtree(key: ObjectKey(item), child: _buildItem(item));
+          }
+          return _buildTop();
+        },
+      ),
+      if (_frozenAt != null)
+        Positioned(
+          right: 12,
+          bottom: 12,
+          child: FloatingActionButton.extended(
+            heroTag: null,
+            backgroundColor: AppTheme.primaryBlue,
+            foregroundColor: Colors.white,
+            onPressed: _jumpToBottom,
+            icon: const Icon(Icons.arrow_downward, size: 18),
+            label: Text(hidden > 0 ? '$hidden new' : 'Latest'),
+          ),
+        ),
+    ]);
+  }
+
+  Widget _buildTop() {
+    if (_offset == null || _loadingEarlier) {
+      return const Padding(
+        padding: EdgeInsets.all(24),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_start > 0) {
+      return Center(child: TextButton(onPressed: _loadEarlier, child: const Text('Load earlier messages')));
+    }
+    if (_transcript.items.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.all(32),
+        child: Text('No messages yet', textAlign: TextAlign.center, style: TextStyle(color: Colors.grey)),
+      );
+    }
+    return const SizedBox.shrink();
+  }
+
+  Widget _buildItem(ChatItem item) => switch (item) {
+        UserMessage m => _userBubble(m.text),
+        AssistantMessage m => _assistantText(m.text),
+        ToolCall t => _ToolCard(tool: t, onCopy: _copy),
+        ChatNote n => Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 6),
+            child: Text(n.text,
+                maxLines: 12,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 12, color: Colors.grey)),
+          ),
+      };
+
+  Widget _userBubble(String text, {bool pending = false}) => Align(
+        alignment: Alignment.centerRight,
+        child: Container(
+          margin: const EdgeInsets.fromLTRB(48, 6, 16, 6),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: AppTheme.primaryBlue.withValues(alpha: pending ? 0.6 : 1),
+            borderRadius: BorderRadius.circular(12).copyWith(topRight: Radius.zero),
+          ),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            SelectableText(text, style: const TextStyle(color: Colors.white)),
+            if (pending)
+              const Padding(
+                padding: EdgeInsets.only(top: 4),
+                child: Text('Queued', style: TextStyle(color: Colors.white70, fontSize: 11)),
+              ),
+          ]),
+        ),
+      );
+
+  Widget _assistantText(String text) {
+    final theme = Theme.of(context);
+    final codeBackground =
+        theme.brightness == Brightness.dark ? AppTheme.surfaceDark : AppTheme.borderLight;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        MarkdownBody(
+          data: text,
+          selectable: true,
+          onTapLink: (_, href, _) {
+            if (href != null) _copy(href, 'Link copied');
+          },
+          // Never fetch images named in a reply.
+          imageBuilder: (uri, title, alt) => Text('[image: ${alt ?? uri}]'),
+          styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
+            code: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 13,
+              color: theme.colorScheme.onSurface,
+              backgroundColor: codeBackground,
+            ),
+            codeblockDecoration:
+                BoxDecoration(color: codeBackground, borderRadius: BorderRadius.circular(8)),
+            tableColumnWidth: const IntrinsicColumnWidth(),
+          ),
+        ),
+        InkWell(
+          onTap: () => _copy(text),
+          child: const Padding(
+            padding: EdgeInsets.symmetric(vertical: 4),
+            child: Icon(Icons.copy, size: 14, color: Colors.grey),
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _buildBanner() {
+    final a = _agent;
+    final String text;
+    if (_error != null) {
+      text = _error!;
+    } else if (a == null) {
+      text = 'Not running, so this is read-only. Start it in the AGENT tab to continue.';
+    } else if (a.paneId == null) {
+      text = 'Running outside tmux, so messages can\'t be sent from here.';
+    } else if (a.status == 'waiting') {
+      text = 'Claude needs an answer${a.waitingFor.isEmpty ? '' : ' (${a.waitingFor})'}.';
+    } else {
+      return const SizedBox.shrink();
+    }
+    return Container(
+      width: double.infinity,
+      color: Colors.orange.withValues(alpha: 0.15),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      child: Row(children: [
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Text(text, maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+          ),
+        ),
+        if (a?.paneId != null) TextButton(onPressed: _openTmux, child: const Text('Open in tmux')),
+      ]),
+    );
+  }
+
+  Widget _buildInput() {
+    final a = _agent;
+    final canSend =
+        a?.paneId != null && (a!.status == 'idle' || a.status == 'busy') && !_sending && !_stopping;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+      decoration: BoxDecoration(border: Border(top: BorderSide(color: Theme.of(context).dividerColor))),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+        Expanded(
+          child: TextField(
+            controller: _input,
+            minLines: 1,
+            maxLines: 6,
+            keyboardType: TextInputType.multiline,
+            decoration: InputDecoration(
+              hintText: a?.status == 'busy' ? 'Queue a message' : 'Message Claude',
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(24)),
+            ),
+          ),
+        ),
+        if (a?.paneId != null && a!.status == 'busy') ...[
+          const SizedBox(width: 8),
+          IconButton.filled(
+            style: IconButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: _stopping ? null : _stop,
+            icon: const Icon(Icons.stop, color: Colors.white),
+            tooltip: 'Stop',
+          ),
+        ],
+        const SizedBox(width: 8),
+        IconButton.filled(
+          onPressed: canSend ? _send : null,
+          icon: const Icon(Icons.send),
+          tooltip: 'Send',
+        ),
+      ]),
+    );
+  }
+
+  void _sync(AppState state) {
+    if (state.isConnected && _connId != state.connectionId) {
+      final server = state.sshService.serverKey;
+      // Plain reconnect keeps the open chat; another server closes it.
+      if (_connId != null && server != _server) {
+        _generation++;
+        _sessionId = null;
+        _pending.clear();
+      }
+      _connId = state.connectionId;
+      _server = server;
+      _agent = null;
+      _live = [];
+      _listLoaded = false;
+      _lastList = DateTime(0);
+    }
+    final request = state.chatRequest;
+    if (request != null && request.serial != _seenRequest) {
+      _seenRequest = request.serial;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _open(request.sessionId, request.title);
+      });
+    }
+    if (_visible && !_polling && !(_timer?.isActive ?? false)) _schedule(Duration.zero);
+  }
+
+  String? _server;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final state = Provider.of<AppState>(context);
+    _sync(state);
+    final open = state.isConnected && _sessionId != null;
+    final status = _statusOf(_agent);
+    return Scaffold(
+      appBar: AppBar(
+        leading: open
+            ? IconButton(icon: const Icon(Icons.arrow_back), onPressed: _close, tooltip: 'Running sessions')
+            : null,
+        titleSpacing: open ? 0 : null,
+        title: open
+            ? Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(_title.isEmpty ? 'Claude' : _title,
+                    maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16)),
+                Text(status.$1, style: TextStyle(fontSize: 12, color: status.$2)),
+              ])
+            : const Text('Chat'),
+        actions: [
+          if (open && _agent?.paneId != null)
+            IconButton(
+              icon: const Icon(Icons.terminal, size: 20),
+              onPressed: _openTmux,
+              tooltip: 'Open in tmux',
+            ),
+          const ThemeSwitchButton(),
+          const ConnectionButton(),
+        ],
+      ),
+      body: !state.isConnected
+          ? const Center(child: Text('Not connected', style: TextStyle(color: Colors.grey)))
+          : !open
+              ? Column(children: [
+                  if (_error != null) _buildBanner(),
+                  Expanded(child: _buildList()),
+                ])
+              : Column(children: [
+                  Expanded(child: _buildChat()),
+                  _buildBanner(),
+                  _buildInput(),
+                ]),
+    );
+  }
+}
+
+class _ToolCard extends StatefulWidget {
+  final ToolCall tool;
+  final void Function(String text) onCopy;
+  const _ToolCard({required this.tool, required this.onCopy});
+
+  @override
+  State<_ToolCard> createState() => _ToolCardState();
+}
+
+class _ToolCardState extends State<_ToolCard> with AutomaticKeepAliveClientMixin {
+  static const _maxChars = 6000;
+  bool _open = false;
+
+  @override
+  bool get wantKeepAlive => _open;
+
+  Widget _block(String text) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cut = text.length > _maxChars
+        ? '${text.substring(0, _maxChars)}\n… ${text.length - _maxChars} more characters (copy to get all)'
+        : text;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: isDark ? AppTheme.backgroundDark : Colors.white,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Stack(children: [
+        SelectableText(cut, style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
+        Positioned(
+          top: 0,
+          right: 0,
+          child: InkWell(
+            onTap: () => widget.onCopy(text),
+            child: const Icon(Icons.copy, size: 14, color: Colors.grey),
+          ),
+        ),
+      ]),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final t = widget.tool;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 3),
+      decoration: BoxDecoration(
+        color: isDark ? AppTheme.surfaceDark : AppTheme.surfaceLight,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: isDark ? AppTheme.borderDark : AppTheme.borderLight),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        InkWell(
+          onTap: () {
+            setState(() => _open = !_open);
+            updateKeepAlive();
+          },
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Row(children: [
+              Icon(
+                t.isRunning ? Icons.more_horiz : t.isError ? Icons.error_outline : Icons.check,
+                size: 16,
+                color: t.isRunning ? Colors.orange : t.isError ? Colors.red : Colors.green,
+              ),
+              const SizedBox(width: 8),
+              Text(t.name, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(t.summary,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: Colors.grey)),
+              ),
+              Icon(_open ? Icons.expand_less : Icons.expand_more, size: 18, color: Colors.grey),
+            ]),
+          ),
+        ),
+        if (_open)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+            child: Column(children: [
+              _block(t.detail),
+              if (t.result != null) _block(t.result!.isEmpty ? '(no output)' : t.result!),
+            ]),
+          ),
+      ]),
+    );
+  }
+}

@@ -59,6 +59,28 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     } catch (_) {}
   }
 
+  // ── Navigation ─────────────────────────────────────────────────────────────
+
+  static const chatTabIndex = 0;
+
+  int _homeTab = chatTabIndex;
+  int get homeTab => _homeTab;
+
+  void setHomeTab(int index) {
+    _homeTab = index;
+    notifyListeners();
+  }
+
+  /// Session another tab asked the Chat tab to open; `serial` tells repeated
+  /// requests for the same session apart.
+  ({int serial, String sessionId, String title})? _chatRequest;
+  ({int serial, String sessionId, String title})? get chatRequest => _chatRequest;
+
+  void openChat(String sessionId, String title) {
+    _chatRequest = (serial: (_chatRequest?.serial ?? 0) + 1, sessionId: sessionId, title: title);
+    setHomeTab(chatTabIndex);
+  }
+
   // ── Connection state ───────────────────────────────────────────────────────
 
   bool _isConnecting = false;

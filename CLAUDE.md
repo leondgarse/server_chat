@@ -10,25 +10,25 @@ server_chat/              # Flutter app root (main codebase)
 │   ├── main.dart
 │   ├── models/
 │   │   ├── app_state.dart          # ChangeNotifier: SSH state, theme mode, currentPath, auto-reconnect
-│   │   └── chat_message.dart
+│   │   └── agent_transcript.dart    # Session .jsonl → chat items (pure Dart, unit tested)
 │   ├── screens/
-│   │   ├── home_screen.dart         # Bottom nav: Shell / Files / PTY / Agent / Tmux + auto-connect
+│   │   ├── home_screen.dart         # Bottom nav: Chat / Files / PTY / Agent / Tmux + auto-connect
 │   │   ├── connect_tab.dart         # SSH form + saved profiles + local port tunnels
-│   │   ├── terminal_tab.dart        # Chat-style shell commands
+│   │   ├── chat_tab.dart            # Chat view of Claude Code sessions
 │   │   ├── pty_tab.dart             # Persistent PTY shell tab (xterm, AutomaticKeepAlive)
 │   │   ├── tmux_tab.dart            # Tmux session tree + pane overview + xterm attach
 │   │   ├── claude_tab.dart          # Agent (Claude / Antigravity) history sessions → Remote Control (tmux)
-│   │   ├── file_edit_tab.dart       # Remote file editor
-│   │   └── interactive_shell_page.dart  # Full-screen xterm PTY pushed for interactive commands
+│   │   └── file_edit_tab.dart       # Remote file editor
 │   ├── services/
 │   │   ├── ssh_service.dart         # dartssh2 wrapper: exec, shell, SFTP, keepalive, port-forward, persistent shell
+│   │   ├── agent_chat_service.dart  # Shell scripts behind Chat: list / poll / send / stop
 │   │   └── foreground_keepalive.dart # flutter_foreground_task wrapper for background SSH
 │   ├── utils/
 │   │   └── theme.dart               # Light/dark TermiConnect theme (Space Grotesk, #0d33f2)
 │   └── widgets/
 │       ├── connection_button.dart   # AppBar SSH status icon → ConnectTab
 │       ├── theme_switch_button.dart # AppBar light/dark/system toggle (cycles, persisted)
-│       ├── special_keys_bar.dart    # Shared PTY key bar for PTY, Tmux, Shell PTY pages
+│       ├── special_keys_bar.dart    # Shared PTY key bar for PTY and Tmux pages
 │       ├── remote_path_picker.dart  # SFTP file browser dialog
 │       └── remote_dir_tree.dart     # Lazy SFTP folder tree (Files tab left panel)
 ├── pubspec.yaml
@@ -44,6 +44,7 @@ server_chat/              # Flutter app root (main codebase)
 | Package | Purpose |
 |---|---|
 | `dartssh2` | SSH client (connect, exec, shell, SFTP, forwardLocal) |
+| `flutter_markdown_plus` | Markdown replies in the Chat tab |
 | `xterm` (Termius fork) | Terminal emulator — `github.com/termius/xterm.dart` |
 | `provider` | State management |
 | `shared_preferences` | Persist SSH profiles, theme preference, tmux prefix key |
@@ -61,18 +62,17 @@ server_chat/              # Flutter app root (main codebase)
 ## Architecture Notes
 
 ### Bottom nav tabs (home_screen.dart)
-- Index 0: Shell (TerminalTab)
+- Index 0: Chat (ChatTab)
 - Index 1: Files (FileEditTab)
 - Index 2: PTY (PtyTab) — persistent xterm shell, starts on connect via `addPostFrameCallback`
 - Index 3: Agent (ClaudeTab)
 - Index 4: Tmux (TmuxTab)
 - ConnectTab is NOT in the nav — accessed via ConnectionButton in every AppBar
 - `_tryAutoConnect()` in `initState` reads `ssh_config.json` and connects automatically, including restoring local port tunnels
-- **CRITICAL**: PtyTab uses a `_starting` bool (set synchronously before `await`) in addition to `_isRunning` to prevent multiple concurrent `startInteractiveShell()` calls during the connect/rebuild cycle. Without this, multiple shell channels open simultaneously, exhausting the server's SSH channel limit and causing `SSHChannelOpenError(2)` in Shell/Files tabs.
+- **CRITICAL**: PtyTab uses a `_starting` bool (set synchronously before `await`) in addition to `_isRunning` to prevent multiple concurrent `startInteractiveShell()` calls during the connect/rebuild cycle. Without this, multiple shell channels open simultaneously, exhausting the server's SSH channel limit and causing `SSHChannelOpenError(2)` in other tabs.
 
 ### Shared Current Directory
-All three content tabs share `AppState.currentPath`:
-- **Shell**: updated after every `cd` command via `state.setCurrentPath(newDir)`
+The Files and Agent tabs share `AppState.currentPath`:
 - **Files**: `_syncCurrentPath()` in `build()` updates `_pathController.text` when `state.currentPath` changes, only if `_contentController.text.isEmpty` (no file open)
 - **Claude**: `_syncCurrentPath()` updates the path field and reloads the session list whenever `state.currentPath` changes (and on connect)
 
@@ -81,6 +81,16 @@ All three content tabs share `AppState.currentPath`:
 - `AppState.setThemeMode(mode)` notifies listeners + persists
 - `ServerChatApp` uses `context.watch<AppState>().themeMode` so `MaterialApp.themeMode` rebuilds instantly
 - `ThemeSwitchButton` widget in every AppBar cycles: Light → Dark → System → Light
+
+### Chat Tab (`chat_tab.dart`, `agent_chat_service.dart`, `agent_transcript.dart`)
+- Claude Code only (agy conversations are `.db` files). Reads `~/.claude/projects/*/<id>.jsonl`, types into the tmux pane that hosts the process. Replies appear per finished block, there is no token streaming
+- `poll()` returns the process state + whole lines appended after a byte offset (1s busy, 2.5s idle, only while the tab is visible). Irrelevant records, inline images and signatures are stripped on the server
+- Status comes from `~/.claude/sessions/<pid>.json`: `idle` / `busy` / `waiting` (+ `waitingFor`). **A pending permission prompt is NOT in the transcript**, only `waiting`
+- **Never send Enter while `waiting`**: it accepts the highlighted answer ("1. Yes"). `send()` re-checks pid start time, session id, pane ancestry and status on the server, and the status once more between paste and Enter
+- `stop()` = Escape, then `C-u` ×60: an early interrupt puts the prompt back into Claude's input box, where the next message would be appended to it. A queued message may start right after the Escape
+- `/clear` / `/resume` in the terminal changes the pid's `sessionId`; the tab follows it
+- Scripts must work on Linux and macOS (`/proc` or `ps -o lstart=` in UTC for `procStart`) and run in a subshell so `exit` is safe
+- Opened from Agent via `AppState.openChat(id, title)`; the tab index lives in `AppState.homeTab`
 
 ### Agent Tab (`claude_tab.dart`)
 - Lists history sessions from `~/.claude/projects/<enc>/*.jsonl` (where `<enc>` = path with every non-alphanumeric char → `-`) AND Antigravity CLI (`agy`) sessions from `~/.gemini/antigravity-cli/` (`conversation_summaries.db`, `history.jsonl`, and live `/proc/<pid>/cwd` via `presence/<cid>.lock`) matching the directory
@@ -145,7 +155,7 @@ All three content tabs share `AppState.currentPath`:
 - **Battery hint** (Connect tab, orange card): shown while `PowerManager.isIgnoringBatteryOptimizations` is false (`AppState.showBatteryHint`, re-checked on app resume via `WidgetsBindingObserver`); "Open settings" → native `openAppSettings` (`ACTION_APPLICATION_DETAILS_SETTINGS`); dismiss persisted as `battery_hint_dismissed`. `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (direct exemption dialog) was removed — Play restricts it
 
 ### Special Keys Bar (shared widget)
-`lib/widgets/special_keys_bar.dart` — used by `PtyTab`, `TmuxSessionPage`, and `InteractiveShellPage`.
+`lib/widgets/special_keys_bar.dart` — used by `PtyTab` and `TmuxSessionPage`.
 - `onKey` callback receives bare key names or modifier-prefixed strings (`'C-a'`, `'CS-Up'`)
 - **Portrait**: Row 1 = PREFIX (optional) · CTRL · SHIFT · ALT · ESC · TAB · HOME · END · DEL; Row 2 = ← ↑ ↓ → · `` ` `` · `|` · `-` · RET (RET is `Expanded` to fill remaining space; backtick, pipe + dash are fixed-width 36px `_FixedKeyBtn`s)
 - **Landscape**: single row with all buttons (including backtick, pipe and dash)
@@ -179,19 +189,19 @@ All three content tabs share `AppState.currentPath`:
   - Tmux: `_listConnId` mismatch → clear + `_loadSessions()`
   - Agent: `_seenConnId` mismatch → clear sessions/RC/live and reload
   - Files: different `serverKey` → close the open file/image (Save would otherwise write it to the same path on the new server); same server (plain reconnect) keeps it
-  - Shell: appends a `── now connected to <server> ──` marker
+  - Chat: different `serverKey` → close the open session; plain reconnect keeps it
 
 ### SSH Service (`ssh_service.dart`)
 - Keepalive: protocol-level (`keepAliveInterval: 20s`) only. Secondary `Timer.periodic(30s)` checks `isConnected` locally — does NOT open SSH channels (avoids channel slot exhaustion).
 - **SFTP**: one shared `SftpClient` per connection (`_getSftp()`, reset on disconnect). `_client.sftp()` opens a new channel each call and dartssh2's `SftpClient.close()` doesn't close it, so per-call clients leaked channels until MaxSessions
 - Home dir cached at connect via `executeCommandFast('echo $HOME')` — NOT `_client!.run()`. `run()` has a dartssh2 bug where it does not close the SSH channel after completion, leaving a slot permanently occupied. `executeCommandFast` properly awaits channel close via stream `onDone`.
 - `resolvePath()` expands `~` to actual home dir (cached after connect)
-- `startInteractiveShell({termType, width, height})` — PTY shell for PTY tab, Tmux, and InteractiveShellPage
+- `startInteractiveShell({termType, width, height})` — PTY shell for PTY tab and Tmux
 - `startRawSession(command)` — `bash -l -s` + PATH-fix subshell + stdin write + EOF (for Claude)
 - `executeCommand(cmd)` — `bash -l -i -c` with stdout/stderr separation; filters bash startup warnings
 - `executeCommandFast(cmd)` — `bash -c` (no login/interactive); faster, for tmux control and home dir detection
 - `executeCommandPersistent(cmd)` — long-lived bash channel, marker-delimited, serialised. See "Persistent Shell" section. Used by tmux hot paths.
-- `cancelCommand()` — closes `_activeCommand` session (Shell stop button)
+- `cancelCommand()` — closes `_activeCommand` session (no caller now)
 
 ### Connect Tab
 - Profiles stored in SharedPreferences key `ssh_profiles` as JSON map
@@ -218,13 +228,6 @@ All three content tabs share `AppState.currentPath`:
 - **Folder tree** (`RemoteDirTree`, `lib/widgets/remote_dir_tree.dart`): lazy per-folder `SSHService.listDirEntries` (symlinks resolved, dirs first), go-up / hidden / refresh / hide header. Tap folder = expand + select as upload target (`_targetDir`); tap file = open it and auto-hide the tree. Toggle icon left of the path field brings it back (`_toggleTree`, roots at the open file's folder or currentPath if none). ≥700px wide: side-by-side; narrower: slides over the editor with a scrim. Kept mounted via `Offstage` so expansion survives hide/show; cleared on server switch
 - **Upload**: target = `_targetDir` ?? `_treeRoot` ?? currentPath (shown in the sheet). "Upload Files" = `pickFiles(allowMultiple: true)` → one listing for name clashes → Overwrite / Skip existing / Cancel → `SSHService.uploadFiles` (one SFTP session, overall byte progress, per-file failures reported). Tree folder refreshed afterwards
 - **Download path resolution**: checks `/storage/emulated/0/Download` first (Android public Downloads, visible to other apps); falls back to `getDownloadsDirectory()` then `getApplicationDocumentsDirectory()`. The platform-default path returns the app-private sandbox on Android which is invisible to file managers, so the public path is preferred.
-
-### Interactive Shell Page (`interactive_shell_page.dart`)
-- Full-screen xterm PTY pushed onto the navigator stack from Shell tab when an interactive command is detected
-- Each invocation creates its own SSH shell session — completely isolated from the persistent PTY tab
-- No input box or history controls — interaction is entirely via the xterm terminal + `SpecialKeysBar`
-- Title shows `command [exited]` when the session ends
-- `_sendKey(String)` + `_sendModified(...)` translate `SpecialKeysBar` key names to raw byte sequences
 
 ## Build & Run
 

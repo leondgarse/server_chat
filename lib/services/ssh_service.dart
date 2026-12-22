@@ -352,16 +352,17 @@ class SSHService {
   Future<String> executeCommandFast(String command) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
     final session = await _client!.execute('bash -c ${_shellEscape(_pathFix + command)}');
-    final out = StringBuffer();
+    // Decode once at the end: a chunk can end in the middle of a character.
+    final out = BytesBuilder(copy: false);
     final done = Completer<void>();
     session.stdout.listen(
-      (d) => out.write(utf8.decode(d, allowMalformed: true)),
+      out.add,
       onDone: () { if (!done.isCompleted) done.complete(); },
       onError: (e) { if (!done.isCompleted) done.completeError(e); },
     );
     session.stderr.listen((_) {});
     await done.future;
-    return out.toString();
+    return utf8.decode(out.takeBytes(), allowMalformed: true);
   }
 
   /// Shell-escape a command string for use with bash -c
@@ -750,67 +751,6 @@ done
     return sessions;
   }
 
-  /// Read and parse a session transcript into displayable turns.
-  /// [maxBytes] bounds the transfer; only the tail is kept for huge files.
-  Future<List<ClaudeTranscriptEntry>> readClaudeTranscript(
-    String remotePath, {
-    int maxBytes = 4 * 1024 * 1024,
-  }) async {
-    final raw = await executeCommandFast('tail -c $maxBytes ${_shellEscape(remotePath)}');
-    final entries = <ClaudeTranscriptEntry>[];
-    for (final line in raw.split('\n')) {
-      if (line.trim().isEmpty) continue;
-      Map<String, dynamic> j;
-      try {
-        j = jsonDecode(line) as Map<String, dynamic>;
-      } catch (_) {
-        continue; // a truncated first line from tail, or a non-JSON record
-      }
-      final type = j['type'] as String?;
-      if (type != 'user' && type != 'assistant') continue;
-      final ts = DateTime.tryParse(j['timestamp'] as String? ?? '');
-      final content = j['message']?['content'];
-
-      if (content is String) {
-        final text = content.trim();
-        if (text.isNotEmpty) {
-          entries.add(ClaudeTranscriptEntry(
-              isUser: true, text: text, timestamp: ts));
-        }
-        continue;
-      }
-      if (content is! List) continue;
-
-      final buffer = StringBuffer();
-      final tools = <String>[];
-      for (final block in content) {
-        if (block is! Map) continue;
-        switch (block['type']) {
-          case 'text':
-            final t = (block['text'] as String? ?? '').trim();
-            if (t.isNotEmpty) {
-              if (buffer.isNotEmpty) buffer.write('\n\n');
-              buffer.write(t);
-            }
-          case 'tool_use':
-            final n = block['name'] as String? ?? 'tool';
-            if (!tools.contains(n)) tools.add(n);
-          // tool_result blocks are skipped — they are raw command output and
-          // would swamp the transcript view.
-        }
-      }
-      final text = buffer.toString().trim();
-      if (text.isEmpty && tools.isEmpty) continue;
-      entries.add(ClaudeTranscriptEntry(
-        isUser: type == 'user',
-        text: text,
-        tools: tools,
-        timestamp: ts,
-      ));
-    }
-    return entries;
-  }
-
   /// Entries of [remotePath] (no `.`/`..`), symlinks resolved so a link to a
   /// directory is reported as a directory. Directories first, then by name.
   Future<List<RemoteEntry>> listDirEntries(String remotePath) async {
@@ -976,19 +916,4 @@ class ClaudeSessionInfo {
   });
 
   String get shortId => id.length > 8 ? id.substring(0, 8) : id;
-}
-
-/// One displayable turn from a session transcript.
-class ClaudeTranscriptEntry {
-  final bool isUser;
-  final String text;
-  final List<String> tools;
-  final DateTime? timestamp;
-
-  ClaudeTranscriptEntry({
-    required this.isUser,
-    required this.text,
-    this.tools = const [],
-    this.timestamp,
-  });
 }

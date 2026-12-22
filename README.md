@@ -4,12 +4,11 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 
 ## Features
 
-### Shell Tab
-- Chat-style terminal: type a command, get the output as a reply bubble
-- Command history (↑/↓ in AppBar)
-- Stop button cancels a running command mid-execution
-- Interactive commands (`vim`, `python`, `ipython`, `claude`, etc.) push a full-screen PTY page (isolated per command)
-- `cd` tracks working directory; shared live with Files and Claude tabs
+### Chat Tab
+- Chat view of Claude Code sessions on the server: messages, Markdown replies, expandable tool cards
+- Lists running sessions; past ones open read-only from the Agent tab ("Open chat")
+- Send or queue messages and stop the current turn (the session must run inside tmux)
+- When Claude asks for permission, "Open in tmux" jumps to the prompt to answer it
 
 ### PTY Tab
 - Persistent full-screen `bash` shell using xterm terminal emulator
@@ -22,7 +21,7 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 ### Files Tab
 - Load a remote file over SSH → edit in a text field → save back
 - Path picker browses the remote filesystem via SFTP
-- Path field automatically follows the current working directory from Shell
+- Path field automatically follows the shared current directory
 - **Download to public Downloads folder**: files saved to `/storage/emulated/0/Download` on Android (visible to other apps), with fallback paths for other platforms
 
 ### Agent Tab
@@ -31,7 +30,7 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 - **New** starts a fresh `claude --remote-control [name]` or `agy --remote-control` session in the current directory
 - Running RC sessions show an `RC` badge; open them to see the live pane output + session URL, attach the terminal (to answer trust / enable prompts), or stop them
 - Settings: custom `claude` and `agy` commands (alias / function / path) and optional `--dangerously-skip-permissions`
-- Folder picker for working directory; automatically follows Shell/Files current path
+- Folder picker for working directory; automatically follows the shared current path
 
 ### Tmux Tab
 - Lists all tmux sessions, windows, and panes in a tree view
@@ -60,18 +59,17 @@ A Flutter SSH client for Android/Linux with a chat-style UX for Claude Code sess
 ### Theme
 - Light, Dark, and System (auto) themes
 - Toggle with the sun/moon icon in the AppBar of any tab — change takes effect instantly and is persisted
-- xterm terminal views (PTY, Tmux, Shell PTY) use a matching light theme when in light mode
+- xterm terminal views (PTY, Tmux) use a matching light theme when in light mode
 
 ## Shared Current Directory
 
 All editing/execution tabs share a single working-directory state (`AppState.currentPath`):
-- **Shell** — updated on every `cd` command
-- **Files** — path field follows Shell's directory automatically (unless a file is already open)
+- **Files** — path field follows it automatically (unless a file is already open)
 - **Claude** — lists history sessions of the current path (reloads when the path changes)
 
 ## Special Keys Bar
 
-Available in the **PTY** tab, **Tmux** full-screen terminal, and **Shell PTY** page:
+Available in the **PTY** tab and **Tmux** full-screen terminal:
 
 | Row (portrait) | Keys |
 |---|---|
@@ -93,14 +91,13 @@ lib/
 │   ├── app_state.dart               # ChangeNotifier: SSH, theme, current path, auto-reconnect
 │   └── chat_message.dart
 ├── screens/
-│   ├── home_screen.dart             # Bottom nav (Shell/Files/PTY/Claude/Tmux) + auto-connect
+│   ├── home_screen.dart             # Bottom nav (Chat/Files/PTY/Agent/Tmux) + auto-connect
 │   ├── connect_tab.dart             # SSH form, profiles, local tunnels
-│   ├── terminal_tab.dart            # Chat-style shell
+│   ├── chat_tab.dart                # Chat view of Claude Code sessions
 │   ├── pty_tab.dart                 # Persistent PTY shell tab
 │   ├── tmux_tab.dart                # Tmux tree view + full xterm session
 │   ├── claude_tab.dart              # Claude history sessions + Remote Control launcher
 │   ├── file_edit_tab.dart           # Remote file editor
-│   └── interactive_shell_page.dart  # Full-screen PTY pushed for interactive shell commands
 ├── services/
 │   ├── ssh_service.dart             # dartssh2 wrapper (exec, shell, SFTP, keepalive, tunnels, persistent shell)
 │   └── foreground_keepalive.dart    # flutter_foreground_task wrapper for background SSH
@@ -109,7 +106,7 @@ lib/
 └── widgets/
     ├── connection_button.dart        # AppBar SSH status icon
     ├── theme_switch_button.dart      # AppBar light/dark/auto toggle
-    ├── special_keys_bar.dart         # Shared PTY key bar (PTY, Tmux, Shell PTY)
+    ├── special_keys_bar.dart         # Shared PTY key bar (PTY, Tmux)
     └── remote_path_picker.dart       # SFTP file/folder browser dialog
 ```
 

@@ -5,7 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/app_state.dart';
-import 'terminal_tab.dart';
+import 'chat_tab.dart';
 import 'file_edit_tab.dart';
 import 'claude_tab.dart';
 import 'pty_tab.dart';
@@ -18,15 +18,13 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  int _currentIndex = 0;
-
   late final List<Widget> _tabs;
 
   @override
   void initState() {
     super.initState();
     _tabs = [
-      const TerminalTab(),
+      const ChatTab(),
       const FileEditTab(),
       const PtyTab(),
       const ClaudeTab(),
@@ -81,14 +79,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final state = context.watch<AppState>();
     return Scaffold(
-      body: IndexedStack(index: _currentIndex, children: _tabs),
+      body: IndexedStack(index: state.homeTab, children: _tabs),
       bottomNavigationBar: BottomNavigationBar(
-        currentIndex: _currentIndex,
-        onTap: (index) => setState(() => _currentIndex = index),
+        currentIndex: state.homeTab,
+        onTap: state.setHomeTab,
         type: BottomNavigationBarType.fixed,
         items: const [
-          BottomNavigationBarItem(icon: Icon(Icons.code),       label: 'SHELL'),
+          BottomNavigationBarItem(icon: Icon(Icons.chat_bubble_outline), label: 'CHAT'),
           BottomNavigationBarItem(icon: Icon(Icons.folder),     label: 'FILES'),
           BottomNavigationBarItem(icon: Icon(Icons.terminal),   label: 'PTY'),
           BottomNavigationBarItem(icon: Icon(Icons.smart_toy),  label: 'AGENT'),

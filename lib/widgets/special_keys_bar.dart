@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../utils/theme.dart';
 
-/// Shared special-keys bar used by TmuxSessionPage and InteractiveShellPage.
+/// Shared special-keys bar used by TmuxSessionPage and PtyTab.
 /// Calls [onKey] with a key name string:
 ///   - bare names: 'Escape', 'Tab', 'Enter', 'Up', 'Down', 'Left', 'Right',
 ///                 'Home', 'End', 'Delete'

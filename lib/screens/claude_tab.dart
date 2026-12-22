@@ -943,6 +943,18 @@ echo "@@OK \$W"
               ],
               const SizedBox(height: 8),
               const Divider(),
+              if (!s.isAgy)
+                ListTile(
+                  leading: const Icon(Icons.chat_bubble_outline, color: AppTheme.primaryBlue),
+                  title: const Text('Open chat'),
+                  subtitle: Text(running || live != null
+                      ? 'Read and reply in the CHAT tab'
+                      : 'Read-only until it is started'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    context.read<AppState>().openChat(s.id, s.title);
+                  },
+                ),
               if (live != null) ...[
                 if (canSendRc)
                   ListTile(
@@ -1433,6 +1445,12 @@ echo "@@OK \$W"
               maxLines: 1, overflow: TextOverflow.ellipsis),
           onTap: l.pane == null ? null : () => _showLivePeek(l),
           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            if (!l.isAgy)
+              IconButton(
+                icon: const Icon(Icons.chat_bubble_outline, size: 20),
+                tooltip: 'Open chat',
+                onPressed: () => context.read<AppState>().openChat(l.id, 'claude ${l.shortId}'),
+              ),
             if (canRc)
               IconButton(
                 icon: const Icon(Icons.cast_connected, size: 20, color: AppTheme.primaryBlue),

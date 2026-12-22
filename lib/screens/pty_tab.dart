@@ -330,7 +330,7 @@ class _PtyTabState extends State<PtyTab> with AutomaticKeepAliveClientMixin {
     });
   }
 
-  /// Send a command to the running PTY session (called from TerminalTab).
+  /// Send a command to the running PTY session.
   void runCommand(String cmd) {
     if (_session == null || !_isRunning) return;
     _scrollToBottom();
