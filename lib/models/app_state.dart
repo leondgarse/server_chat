@@ -24,7 +24,17 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Back from system settings (or just reopened): re-check the battery state.
-    if (state == AppLifecycleState.resumed) refreshBatteryState();
+    if (state != AppLifecycleState.resumed) return;
+    refreshBatteryState();
+    if (isConnected) {
+      // The connection often dies while the phone sleeps: find out now.
+      sshService.checkAlive(timeout: const Duration(seconds: 6));
+    } else if (_dropped && !isConnecting) {
+      // Don't sit out the backoff, and try again if the attempts ran out.
+      _reconnectTimer?.cancel();
+      _reconnectAttempts = 0;
+      _doAutoReconnect();
+    }
   }
 
   // ── Theme ──────────────────────────────────────────────────────────────────
@@ -113,11 +123,17 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   static const _maxReconnectAttempts = 8;
   Timer? _reconnectTimer;
 
+  /// The connection was lost and not restored or closed by the user since.
+  bool _dropped = false;
+
   void _onUnexpectedDisconnect() {
     _currentPath = '/';
     try { WakelockPlus.disable(); } catch (_) {}
     notifyListeners();
-    if (autoReconnect) _scheduleReconnect();
+    if (autoReconnect) {
+      _dropped = true;
+      _scheduleReconnect();
+    }
   }
 
   void _scheduleReconnect() {
@@ -276,6 +292,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         _jumpLabel = jump == null ? null : '${jump.username}@${jump.host}';
         _currentPath = sshService.homeDir;
         _reconnectAttempts = 0;
+        _dropped = false;
         try { await WakelockPlus.enable(); } catch (_) {}
         // Start the foreground service so the OS keeps our process alive
         // (and the SSH socket open) even when the app is backgrounded.
@@ -293,6 +310,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     // Cancel any pending reconnect — this is intentional.
     _reconnectTimer?.cancel();
     _reconnectAttempts = 0;
+    _dropped = false;
     // SSHService.disconnect() sets _client=null before closing, so
     // _handleUnexpectedDisconnect() becomes a no-op and onDisconnected is never called.
     sshService.disconnect();

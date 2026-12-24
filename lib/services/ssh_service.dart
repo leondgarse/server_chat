@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
+import 'monitored_socket.dart';
 
 /// Optional bastion / jump host (like OpenSSH `ProxyJump`). The app connects
 /// to this host first, then opens a direct-tcpip channel to the target and
@@ -82,7 +83,7 @@ class SSHService {
     if (cached != null) return cached;
     final client = _client;
     if (client == null) throw Exception('Not connected to SSH server');
-    final opening = _sftpOpening ??= client.sftp();
+    final opening = _sftpOpening ??= _orLost(client.sftp());
     try {
       final sftp = await opening;
       if (identical(_client, client)) _sftp = sftp;
@@ -129,13 +130,15 @@ class SSHService {
         }
       }
 
+      final monitored = MonitoredSocket(socket);
+      _socket = monitored;
       _client = SSHClient(
-        socket,
+        monitored,
         username: username,
         onPasswordRequest: password != null ? () => password : null,
         identities: privateKey != null ? [...SSHKeyPair.fromPem(privateKey)] : null,
-        // Protocol-level keepalive: sends SSH_MSG_GLOBAL_REQUEST every 20s.
-        // After 3 unanswered probes (60s) dartssh2 closes the socket.
+        // Sends SSH_MSG_GLOBAL_REQUEST every 20s. dartssh2 never checks for a
+        // missing reply; checkAlive() does.
         keepAliveInterval: const Duration(seconds: 20),
       );
 
@@ -155,14 +158,16 @@ class SSHService {
       }
       client.done.then((_) => onDone()).catchError((Object e) => onDone(e));
 
-      // Secondary timer: detects dead connections by checking isConnected.
-      // We do NOT open a new SSH channel here — the protocol-level keepAliveInterval
-      // (20s) is sufficient to detect broken connections without consuming session slots.
+      // Notices connections that died silently (network change, phone asleep):
+      // without this every request would wait for the OS to give up on TCP.
+      // Uses pings, so no SSH channel is opened.
       _keepAliveTimer?.cancel();
       _keepAliveTimer = Timer.periodic(const Duration(seconds: 30), (_) {
         if (!isConnected) {
           debugPrint('SSHService: 30s check found client closed at ${DateTime.now().toIso8601String()}');
           _handleUnexpectedDisconnect();
+        } else {
+          checkAlive();
         }
       });
 
@@ -218,6 +223,62 @@ class SSHService {
   }
 
   /// Called whenever the connection closes without an explicit disconnect() call.
+  /// Drops the connection (which starts the auto-reconnect) when the server
+  /// sends nothing at all for [timeout] after a ping. Any data counts, so a
+  /// slow transfer that holds the ping's reply back is not mistaken for a loss.
+  void checkAlive({Duration timeout = const Duration(seconds: 20)}) {
+    final client = _client;
+    final socket = _socket;
+    if (client == null || socket == null || client.isClosed) return;
+    client.ping().ignore();
+    final waited = Stopwatch()..start();
+    Timer(timeout, () {
+      if (!identical(_client, client) || socket.sinceReceived.elapsed < waited.elapsed) return;
+      if (waited.elapsed > timeout * 1.5) {
+        // The phone froze the app meanwhile: a reply may be waiting unread.
+        checkAlive(timeout: timeout);
+        return;
+      }
+      debugPrint('SSHService: no answer for ${timeout.inSeconds}s, dropping the connection');
+      _handleUnexpectedDisconnect();
+      client.close();
+    });
+  }
+
+  MonitoredSocket? _socket;
+
+  // Requests waiting for the server. dartssh2 leaves a channel that was still
+  // being opened pending forever when the connection closes, so they are failed
+  // here; otherwise the caller (e.g. the Chat poll) stays stuck after a reconnect.
+  final Set<void Function()> _waiting = {};
+
+  Future<T> _orLost<T>(Future<T> work) {
+    final result = Completer<T>();
+    void lost() {
+      if (!result.isCompleted) result.completeError(Exception('Connection lost'));
+    }
+
+    _waiting.add(lost);
+    work.then((v) {
+      if (!result.isCompleted) result.complete(v);
+    }, onError: (Object e, StackTrace st) {
+      if (!result.isCompleted) result.completeError(e, st);
+    }).whenComplete(() => _waiting.remove(lost));
+    return result.future;
+  }
+
+  void _failWaiting() {
+    final waiting = _waiting.toList();
+    _waiting.clear();
+    for (final lost in waiting) {
+      lost();
+    }
+  }
+
+  Future<SSHSession> _execute(String command) => _orLost(_client!.execute(command));
+
+  Future<SSHSession> _shell({required SSHPtyConfig pty}) => _orLost(_client!.shell(pty: pty));
+
   void _handleUnexpectedDisconnect() {
     if (_client == null) return; // already handled
     debugPrint('SSHService: unexpected disconnect');
@@ -230,6 +291,7 @@ class SSHService {
     _jumpClient?.close();
     _jumpClient = null;
     _closeLocalForwards();
+    _failWaiting();
     onDisconnected?.call();
   }
 
@@ -297,6 +359,7 @@ class SSHService {
     _sftp = null;
     _sftpOpening = null;
     _closeLocalForwards();
+    _failWaiting();
     c?.close();
     _jumpClient?.close();
     _jumpClient = null;
@@ -321,7 +384,7 @@ class SSHService {
   Future<String> executeCommand(String command) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
     try {
-      final session = await _client!.execute('bash -l -i -c ${_shellEscape(command)}');
+      final session = await _execute('bash -l -i -c ${_shellEscape(command)}');
       _activeCommand = session;
       final out = StringBuffer();
       final err = StringBuffer();
@@ -351,7 +414,7 @@ class SSHService {
   /// need the user's PATH or shell startup files.
   Future<String> executeCommandFast(String command) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    final session = await _client!.execute('bash -c ${_shellEscape(_pathFix + command)}');
+    final session = await _execute('bash -c ${_shellEscape(_pathFix + command)}');
     // Decode once at the end: a chunk can end in the middle of a character.
     final out = BytesBuilder(copy: false);
     final done = Completer<void>();
@@ -361,7 +424,7 @@ class SSHService {
       onError: (e) { if (!done.isCompleted) done.completeError(e); },
     );
     session.stderr.listen((_) {});
-    await done.future;
+    await _orLost(done.future);
     return utf8.decode(out.takeBytes(), allowMalformed: true);
   }
 
@@ -378,7 +441,7 @@ class SSHService {
     if (_persistentReady != null) return _persistentReady;
     _persistentReady = (() async {
       if (!isConnected) throw Exception('Not connected to SSH server');
-      final s = await _client!.execute('bash');
+      final s = await _execute('bash');
       _persistentShell = s;
       _persistentBuf.clear();
       _persistentStdoutSub = s.stdout.listen(
@@ -510,13 +573,13 @@ class SSHService {
 
   Future<SSHSession?> startSession() async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    return await _client!.execute('bash');
+    return await _execute('bash');
   }
 
   /// Start a non-PTY login bash session for claude --output-format stream-json.
   Future<SSHSession> startCommandSession() async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    return await _client!.execute('bash -l');
+    return await _execute('bash -l');
   }
 
   /// Execute [command] and stream stdout+stderr to [onData].
@@ -525,7 +588,7 @@ class SSHService {
     void Function(String chunk) onData,
   ) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    final session = await _client!.execute('bash -l -i -c ${_shellEscape(command)}');
+    final session = await _execute('bash -l -i -c ${_shellEscape(command)}');
 
     final done = Completer<void>();
     session.stdout.listen(
@@ -551,7 +614,7 @@ class SSHService {
     // "case $- in *i*)" guard present in most distributions.
     // The "no job control" / "cannot set terminal" messages that -i emits on a
     // non-TTY are already filtered in the caller's stderr listener.
-    final session = await _client!.execute('bash -i -l -s');
+    final session = await _execute('bash -i -l -s');
     // Export the resolved PATH so subprocesses (e.g. claude → python3) find
     // conda/virtualenv binaries even though this session has no TTY.
     const pathFix =
@@ -569,7 +632,7 @@ class SSHService {
     int height = 25,
   }) async {
     if (!isConnected) throw Exception('Not connected to SSH server');
-    return await _client!.shell(
+    return await _shell(
       pty: SSHPtyConfig(type: termType, width: width, height: height),
     );
   }
@@ -608,7 +671,7 @@ class SSHService {
     if (!isConnected) throw Exception('Not connected to SSH server');
     final resolved = resolvePath(path);
     // Stream content directly via SSH stdin — no shell escaping, no size limit.
-    final session = await _client!.execute('cat > "$resolved"');
+    final session = await _execute('cat > "$resolved"');
     session.stdin.add(utf8.encode(content));
     await session.stdin.close();
     await session.done;

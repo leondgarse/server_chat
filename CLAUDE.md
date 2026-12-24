@@ -202,7 +202,8 @@ The Files and Agent tabs share `AppState.currentPath`:
   - Chat: different `serverKey` → close the open session; plain reconnect keeps it
 
 ### SSH Service (`ssh_service.dart`)
-- Keepalive: protocol-level (`keepAliveInterval: 20s`) only. Secondary `Timer.periodic(30s)` checks `isConnected` locally — does NOT open SSH channels (avoids channel slot exhaustion).
+- Keepalive: `keepAliveInterval: 20s` only sends pings; dartssh2 never notices a missing reply. `checkAlive()` (every 30s, and 6s after app resume) drops the connection when nothing at all arrives after a ping (`MonitoredSocket`), which starts the auto-reconnect. No SSH channels are opened for it
+- dartssh2 leaves a channel that is still opening pending forever when the connection closes: open channels only through `_execute` / `_shell` / `_orLost`, which fail with "Connection lost". Otherwise callers with a busy flag (Chat `_polling`, PTY `_starting`) stay stuck after a reconnect
 - **SFTP**: one shared `SftpClient` per connection (`_getSftp()`, reset on disconnect). `_client.sftp()` opens a new channel each call and dartssh2's `SftpClient.close()` doesn't close it, so per-call clients leaked channels until MaxSessions
 - Home dir cached at connect via `executeCommandFast('echo $HOME')` — NOT `_client!.run()`. `run()` has a dartssh2 bug where it does not close the SSH channel after completion, leaving a slot permanently occupied. `executeCommandFast` properly awaits channel close via stream `onDone`.
 - `resolvePath()` expands `~` to actual home dir (cached after connect)
