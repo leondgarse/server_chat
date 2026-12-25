@@ -9,6 +9,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakeSsh extends SSHService {
   String status = 'idle';
+  bool running = true;
+  final started = <String>[];
   final sent = <String>[];
   final answers = <String>[];
   String dialog = '';
@@ -38,7 +40,12 @@ class _FakeSsh extends SSHService {
       status = 'idle';
       return '@@OK\n';
     }
-    final row = '@@R\t%1|||0|||main\t${jsonEncode({
+    if (command.contains('new-window')) {
+      started.add(command);
+      return '@@OK @5 3\n';
+    }
+    if (command.contains('grep -m1 -oE')) return '/w';
+    final row = !running ? '' : '@@R\t%1|||0|||main\t${jsonEncode({
       'pid': 7, 'sessionId': 'abc-1', 'name': 'My session', 'cwd': '/w', 'status': status,
       if (status == 'waiting') 'waitingFor': 'permission prompt',
     })}\n';
@@ -112,6 +119,61 @@ void main() {
     expect(state.fake.answers.single, contains(r'-l 2 &&'));
     expect(find.textContaining('Do you want to proceed?'), findsNothing);
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  Future<_FakeState> open(WidgetTester tester, {required bool resume, bool running = false}) async {
+    SharedPreferences.setMockInitialValues({'claude_cmd': 'cc'});
+    tester.view.physicalSize = const Size(360, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final state = _FakeState()..fake.running = running;
+    await tester.pumpWidget(ChangeNotifierProvider<AppState>.value(
+      value: state,
+      child: const MaterialApp(home: ChatTab()),
+    ));
+    state.openChat('abc-1', 'Old one', path: '/other', resume: resume);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    return state;
+  }
+
+  testWidgets('resumes an exited session and connects to it', (tester) async {
+    final state = await open(tester, resume: false);
+    expect(state.fake.started, isEmpty);
+    await tester.tap(find.text('Resume'));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    final script = state.fake.started.single;
+    expect(script, contains('cc --resume abc-1;'));
+    expect(script, isNot(contains('--remote-control')));
+    expect(script, contains("cd '/w'"), reason: 'the folder in the session file wins');
+    expect(find.textContaining('Starting Claude'), findsOneWidget);
+    expect(find.text('Open in tmux'), findsOneWidget);
+    expect(find.text('Resume'), findsNothing);
+
+    state.fake.running = true;
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(seconds: 2));
+    await tester.enterText(find.byType(TextField), 'go on');
+    await tester.pump();
+    await tester.tap(find.byTooltip('Send'));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(state.fake.sent, hasLength(1));
+    expect(find.textContaining('Starting Claude'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('resume from AGENT starts at once, but never a second copy', (tester) async {
+    final state = await open(tester, resume: true);
+    expect(state.fake.started, hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+    final live = await open(tester, resume: true, running: true);
+    expect(live.fake.started, isEmpty);
+    expect(find.text('Resume'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 }

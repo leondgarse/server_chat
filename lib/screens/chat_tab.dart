@@ -7,6 +7,7 @@ import '../models/agent_prompt.dart';
 import '../models/agent_transcript.dart';
 import '../models/app_state.dart';
 import '../services/agent_chat_service.dart';
+import '../services/agent_launcher.dart';
 import '../utils/theme.dart';
 import '../widgets/connection_button.dart';
 import '../widgets/link_sheet.dart';
@@ -49,6 +50,14 @@ class _ChatTabState extends State<ChatTab>
   String _title = '';
   String _provider = 'claude';
   LiveAgent? _agent;
+
+  /// Folder of the open session, '' when unknown.
+  String _path = '';
+  bool _resuming = false;
+
+  /// tmux window the session was resumed in, until it shows up as running.
+  AgentWindow? _started;
+  DateTime _startedAt = DateTime(0);
   AgentTranscript _transcript = AgentTranscript();
   int? _offset;
   int _start = 0;
@@ -137,7 +146,7 @@ class _ChatTabState extends State<ChatTab>
     } finally {
       _polling = false;
       if (mounted) {
-        final fast = _agent != null && (_agent!.status == 'busy' || _pending.isNotEmpty);
+        final fast = _started != null || (_agent != null && (_agent!.status == 'busy' || _pending.isNotEmpty));
         _schedule(Duration(milliseconds: _sessionId == null ? 5000 : fast ? 1000 : 2500));
       }
     }
@@ -152,6 +161,7 @@ class _ChatTabState extends State<ChatTab>
       _live = live..sort((a, b) => _displayName(a).compareTo(_displayName(b)));
       _listLoaded = true;
       if (_sessionId != null) _agent ??= _agentFor(_sessionId!);
+      if (_agent != null) _started = null;
     });
   }
 
@@ -163,7 +173,7 @@ class _ChatTabState extends State<ChatTab>
 
   Future<void> _refreshSession() async {
     // Not running (yet): look for it now and then, it may be started in AGENT.
-    if (_agent == null && DateTime.now().difference(_lastList).inSeconds > 6) {
+    if (_agent == null && (_started != null || DateTime.now().difference(_lastList).inSeconds > 6)) {
       await _refreshList();
     }
     final id = _sessionId;
@@ -175,7 +185,7 @@ class _ChatTabState extends State<ChatTab>
     final agent = update.agent;
     if (agent != null && agent.sessionId != id) {
       // /clear or /resume in the terminal: same process, new session file.
-      _open(agent.sessionId, agent.name, provider: agent.provider, agent: agent);
+      _open(agent.sessionId, agent.name, provider: agent.provider, path: agent.cwd, agent: agent);
       return;
     }
     setState(() {
@@ -216,12 +226,15 @@ class _ChatTabState extends State<ChatTab>
 
   // ─── Actions ───────────────────────────────────────────────────────────────
 
-  void _open(String id, String title, {required String provider, LiveAgent? agent}) {
+  void _open(String id, String title, {required String provider, String path = '', LiveAgent? agent}) {
     setState(() {
       _generation++;
       _sessionId = id;
       _title = title;
       _provider = provider;
+      _path = path;
+      _started = null;
+      _resuming = false;
       _noTranscript = false;
       _prompt = null;
       _agent = agent ?? _agentFor(id);
@@ -255,6 +268,48 @@ class _ChatTabState extends State<ChatTab>
       _loadingEarlier = true;
     });
     _schedule(Duration.zero);
+  }
+
+  /// Starts the open session again in tmux, unless it is running after all.
+  Future<void> _resume() async {
+    final id = _sessionId;
+    if (id == null || _resuming) return;
+    final provider = _provider;
+    setState(() => _resuming = true);
+    AgentWindow? started;
+    String? error;
+    try {
+      // A second copy would write to the same conversation.
+      final running = (await _service.listLive()).any((a) => a.sessionId == id);
+      if (!running) {
+        final folder = provider == 'claude' ? await _service.claudeFolder(id) : null;
+        final path = folder ?? _path;
+        if (path.isEmpty) throw Exception('its folder is unknown, start it in the AGENT tab');
+        final commands = await AgentCommands.load();
+        started = await startAgentWindow(
+          _state.sshService.executeCommandFast,
+          cliCommand: commands.build(provider, resumeId: id, remoteControl: false),
+          label: provider,
+          window: agentWindowName(provider, id, remoteControl: false),
+          path: path,
+          otherNames: [if (provider != 'codex') agentWindowName(provider, id)],
+        );
+      }
+    } catch (e) {
+      error = '$e'.replaceFirst('Exception: ', '');
+    }
+    if (!mounted) return;
+    if (error != null) _snack('Not resumed: $error');
+    if (_sessionId != id) return;
+    setState(() {
+      _resuming = false;
+      _lastList = DateTime(0);
+      if (started != null) {
+        _started = started;
+        _startedAt = DateTime.now();
+      }
+    });
+    _schedule(const Duration(milliseconds: 500));
   }
 
   Future<void> _send() async {
@@ -327,13 +382,14 @@ class _ChatTabState extends State<ChatTab>
 
   void _openTmux() {
     final a = _agent;
-    if (a?.tmuxSession == null) return;
+    final started = _started;
+    if (a?.tmuxSession == null && started == null) return;
     Navigator.of(context).push(MaterialPageRoute(
       builder: (_) => TmuxSessionPage(
-        sessionName: a!.tmuxSession!,
+        sessionName: a?.tmuxSession ?? agentTmuxSession,
         state: _state,
-        initialWindowIndex: a.windowIndex,
-        initialPaneIdToFocus: a.paneId,
+        initialWindowIndex: a?.tmuxSession == null ? started?.index : a!.windowIndex,
+        initialPaneIdToFocus: a?.paneId,
       ),
     ));
   }
@@ -443,7 +499,7 @@ class _ChatTabState extends State<ChatTab>
           side: BorderSide(color: theme.brightness == Brightness.dark ? AppTheme.borderDark : AppTheme.borderLight),
           borderRadius: BorderRadius.circular(16)),
       child: InkWell(
-        onTap: () => _open(a.sessionId, _displayName(a), provider: a.provider, agent: a),
+        onTap: () => _open(a.sessionId, _displayName(a), provider: a.provider, path: a.cwd, agent: a),
         child: Padding(
           padding: const EdgeInsets.all(16),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -615,11 +671,19 @@ class _ChatTabState extends State<ChatTab>
 
   Widget _buildBanner() {
     final a = _agent;
+    final starting = a == null && (_resuming || _started != null);
+    final slow = _started != null && DateTime.now().difference(_startedAt).inSeconds > 15;
     final String text;
     if (_error != null) {
       text = _error!;
+    } else if (starting) {
+      text = slow
+          ? 'Not ready yet. It may be asking something in the terminal, such as whether to trust the folder.'
+          : 'Starting ${_agentLabel(_provider)}…';
     } else if (a == null) {
-      text = 'Not running, so this is read-only. Start it in the AGENT tab to continue.';
+      // Unknown until the running sessions were listed once.
+      if (_lastList.year < 1000) return const SizedBox.shrink();
+      text = 'Not running. Resume it to continue the conversation.';
     } else if (a.paneId == null) {
       text = _provider == 'codex' ? 'No matching Codex pane found. This chat is read-only.' : 'Running outside tmux, so messages can\'t be sent from here.';
     } else if (a.status == 'waiting') {
@@ -638,7 +702,10 @@ class _ChatTabState extends State<ChatTab>
             child: Text(text, maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
           ),
         ),
-        if (a?.paneId != null) TextButton(onPressed: _openTmux, child: const Text('Open in tmux')),
+        if (a?.paneId != null || (starting && _started != null))
+          TextButton(onPressed: _openTmux, child: const Text('Open in tmux')),
+        if (a == null && _sessionId != null && !_resuming && (!starting || slow))
+          TextButton(onPressed: _resume, child: Text(slow ? 'Retry' : 'Resume')),
       ]),
     );
   }
@@ -750,7 +817,9 @@ class _ChatTabState extends State<ChatTab>
     if (request != null && request.serial != _seenRequest) {
       _seenRequest = request.serial;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _open(request.sessionId, request.title, provider: request.provider);
+        if (!mounted) return;
+        _open(request.sessionId, request.title, provider: request.provider, path: request.path);
+        if (request.resume) _resume();
       });
     }
     if (_visible && !_polling && !(_timer?.isActive ?? false)) _schedule(Duration.zero);

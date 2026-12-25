@@ -6,7 +6,7 @@ A Flutter SSH client for Android/Linux with a chat-style UX for coding agent ses
 
 ### Chat Tab
 - Chat view of Claude Code, Codex and Antigravity sessions on the server: messages, Markdown replies, expandable tool cards
-- Lists running sessions; past ones open read-only from the Agent tab ("Open chat")
+- Lists running sessions; past ones open from the Agent tab: "Open chat" to read, "Resume in chat" (or **Resume** in the chat) to continue them
 - Send or queue messages and stop the current turn (the session must run inside tmux)
 - Answer permission prompts and single-choice questions with buttons; "Open in tmux" for anything else
 
@@ -28,6 +28,7 @@ A Flutter SSH client for Android/Linux with a chat-style UX for coding agent ses
 ### Agent Tab
 - Lists [Claude Code](https://github.com/anthropics/claude-code) (`~/.claude/projects/<encoded-path>/*.jsonl`) and **Antigravity CLI (`agy`)** (`~/.gemini/antigravity-cli/conversation_summaries.db`) history sessions for the current directory, newest first, with title, age, message count and size
 - **Codex** history comes from `$CODEX_HOME/sessions` (default `~/.codex/sessions`). Choose **New → Codex** or **Resume Codex in tmux** to run `codex` or `codex resume <id>`. Attach to the pane for initial setup, approvals and the first prompt of a new session. CHAT can send and interrupt once a matching live pane is found. Shared daemon sessions need a unique matching pane title and directory. Unmatched sessions stay read-only.
+- Tap an exited session → **Resume in chat**: runs `claude --resume <id>` or `agy --conversation <id>` in tmux (`chat-<id8>`) without Remote Control and opens it in CHAT
 - Tap a session → **Start in Remote Control**: runs `claude --resume <id> --remote-control` (`crc-<id8>`) or `agy --conversation <id> --remote-control` (`arc-<id8>`) in a detached tmux session, so it keeps running after the app disconnects
 - **New** starts a fresh `claude --remote-control [name]` or `agy --remote-control` session in the current directory
 - Running RC sessions show an `RC` badge; open them to see the live pane output + session URL, attach the terminal (to answer trust / enable prompts), or stop them

@@ -66,4 +66,26 @@ void main() {
       }
     },
   );
+
+  testWidgets('AGENT offers to resume an exited session in chat', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final state = _AgentState();
+    await tester.pumpWidget(
+      ChangeNotifierProvider<AppState>.value(
+        value: state,
+        child: const MaterialApp(home: ClaudeTab()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Codex test session'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Resume in chat'));
+    await tester.pumpAndSettle();
+    final request = state.chatRequest!;
+    expect(request.resume, isTrue);
+    expect(request.provider, 'codex');
+    expect(request.path, isNotEmpty);
+    expect(state.homeTab, AppState.chatTabIndex);
+    expect(state.sshService.launches, isEmpty, reason: 'CHAT starts it');
+  });
 }

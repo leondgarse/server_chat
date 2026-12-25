@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/app_state.dart';
+import '../services/agent_launcher.dart';
 import '../services/codex_script.dart';
 import '../utils/text_truncator.dart';
 import '../utils/theme.dart';
@@ -26,7 +27,7 @@ String _prefix(String provider) => switch (provider) {
 
 /// Shared tmux session that hosts every Remote Control process, one window
 /// each (window name = `crc-<id8>` / `arc-<id8>`).
-const String _rcSession = 'agent-rc';
+const String _rcSession = agentTmuxSession;
 
 /// Sessions shown per section until "Show all" is tapped.
 const int _collapsedCount = 5;
@@ -60,7 +61,7 @@ class ClaudeHistorySession {
 
   bool get isAgy => provider == 'agy';
   String get shortId => id.length > 8 ? id.substring(0, 8) : id;
-  String get tmuxName => '${_prefix(provider)}${provider == 'codex' ? id : shortId}';
+  String get tmuxName => agentWindowName(provider, id);
 }
 
 /// One row of `tmux list-panes -a`.
@@ -679,27 +680,8 @@ fi
       p != null &&
       ((p.session == _rcSession && _isRcSessionName(p.windowName)) || _isRcSessionName(p.session));
 
-  /// Codex uses its interactive CLI. Only Claude and agy take --remote-control.
-  String _agentCommand({String? resumeId, String? name, required String provider}) {
-    if (provider == 'codex') {
-      return resumeId == null ? _codexCmd : '$_codexCmd resume ${_sq(resumeId)}';
-    }
-    if (provider == 'agy') {
-      final cmd = _agyCmd.isEmpty ? 'agy' : _agyCmd;
-      final b = StringBuffer(cmd);
-      if (resumeId != null) b.write(' --conversation $resumeId');
-      if (_skipPermissions) b.write(' --dangerously-skip-permissions');
-      b.write(' --remote-control');
-      return b.toString();
-    }
-    final cmd = _claudeCmd.isEmpty ? 'claude' : _claudeCmd;
-    final b = StringBuffer(cmd);
-    if (resumeId != null) b.write(' --resume $resumeId');
-    if (_skipPermissions) b.write(' --dangerously-skip-permissions');
-    b.write(' --remote-control');
-    if (name != null && name.trim().isNotEmpty) b.write(' ${_sq(name.trim())}');
-    return b.toString();
-  }
+  AgentCommands get _commands => AgentCommands(
+      claude: _claudeCmd, agy: _agyCmd, codex: _codexCmd, skipPermissions: _skipPermissions);
 
   /// Start an agent inside a detached tmux session so it keeps running
   /// after this SSH connection drops.
@@ -715,43 +697,24 @@ fi
       _snack('Not connected');
       return;
     }
-    final cliCmd = _agentCommand(resumeId: resumeId, name: name, provider: provider);
-    final label = provider;
-    // bash -l -i so aliases/functions from .bashrc (custom command) work.
-    // Ensure ~/.local/bin is on PATH so ~/.local/bin/agy or claude is found.
-    // After the CLI exits, keep the pane open so errors stay readable.
-    final inner = 'export PATH="\$HOME/.local/bin:\$PATH"; $cliCmd; echo; echo "[$label exited — press Enter to close]"; read _';
-    final shell = 'bash -l -i -c ${_sq(inner)}';
-    // One shared session ($_rcSession), one window per agent. Window ids
-    // (@N) are used as targets afterwards so renames can't break lookups.
-    final command = '''
-S=${_sq(_rcSession)}; N=${_sq(tmuxName)}
-if tmux list-windows -a -F '#{session_name}|||#{window_name}' 2>/dev/null | grep -qxF "\$S|||\$N" \\
-   || tmux has-session -t "=\$N" 2>/dev/null; then echo "@@EXISTS"; exit 0; fi
-if tmux has-session -t "=\$S" 2>/dev/null; then
-  W=\$(tmux new-window -d -P -F '#{window_id}' -t "=\$S:" -n "\$N" -c ${_sq(path)} ${_sq(shell)})
-else
-  W=\$(tmux new-session -d -P -F '#{window_id}' -s "\$S" -n "\$N" -x 200 -y 50 -c ${_sq(path)} ${_sq(shell)})
-fi
-[ -n "\$W" ] || exit 1
-tmux set-window-option -t "\$W" automatic-rename off >/dev/null 2>&1
-tmux set-window-option -t "\$W" allow-rename off >/dev/null 2>&1
-echo "@@OK \$W"
-''';
-    String? windowId;
+    final AgentWindow window;
     try {
-      final out = await state.sshService.executeCommandFast(command);
-      if (out.contains('@@EXISTS')) {
-        _snack('Already running in tmux "$tmuxName"');
-      } else if (out.contains('@@OK')) {
-        windowId = RegExp(r'@@OK (@\d+)').firstMatch(out)?.group(1);
-        _snack('$label starting in tmux "$_rcSession:$tmuxName"');
-      } else {
-        _snack('Failed to start tmux session${out.trim().isEmpty ? "" : ": ${out.trim()}"}');
-        return;
-      }
+      window = await startAgentWindow(
+        state.sshService.executeCommandFast,
+        cliCommand: _commands.build(provider, resumeId: resumeId, name: name),
+        label: provider,
+        window: tmuxName,
+        path: path,
+        otherNames: [
+          if (resumeId != null && provider != 'codex')
+            agentWindowName(provider, resumeId, remoteControl: false),
+        ],
+      );
+      _snack(window.existed
+          ? 'Already running in tmux "$_rcSession"'
+          : '$provider starting in tmux "$_rcSession:$tmuxName"');
     } catch (e) {
-      _snack('Error: $e');
+      _snack('Failed to start: $e');
       return;
     }
     await _loadSessions();
@@ -762,8 +725,9 @@ echo "@@OK \$W"
     final proc = _rcProcs[tmuxName];
     if (proc != null) {
       _showRcPeek(proc);
-    } else if (windowId != null) {
-      _showPeek(windowId, '$_rcSession:$tmuxName', () => _attachTo(_rcSession));
+    } else {
+      _showPeek(window.id, '$_rcSession:$tmuxName',
+          () => _attachTo(_rcSession, windowIndex: window.index));
     }
   }
 
@@ -913,7 +877,7 @@ echo "@@OK \$W"
 
   Future<void> _showSessionSheet(ClaudeHistorySession s) async {
     final proc = _rcProcs[s.tmuxName];
-    final running = proc != null;
+    final running = proc != null && !proc.exited;
     // Running elsewhere (not one of our RC windows).
     final live = running ? null : _live[s.id];
     final livePane = live?.pane;
@@ -967,12 +931,24 @@ echo "@@OK \$W"
                     ? 'Read-only until a Codex pane is identified'
                     : running || live != null
                     ? 'Read and reply in the CHAT tab'
-                    : 'Read-only until it is started'),
+                    : 'Read it without starting it'),
                 onTap: () {
                   Navigator.pop(ctx);
-                  context.read<AppState>().openChat(s.id, s.title, provider: s.provider);
+                  context.read<AppState>().openChat(s.id, s.title, provider: s.provider, path: _loadedPath);
                 },
               ),
+              if (!running && live == null)
+                ListTile(
+                  leading: const Icon(Icons.play_arrow, color: AppTheme.primaryBlue),
+                  title: const Text('Resume in chat'),
+                  subtitle: Text(_commands.build(s.provider, resumeId: s.id, remoteControl: false)
+                      .replaceAll(s.id, '${s.shortId}…')),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    context.read<AppState>().openChat(s.id, s.title,
+                        provider: s.provider, path: _loadedPath, resume: true);
+                  },
+                ),
               if (live != null) ...[
                 if (canSendRc)
                   ListTile(
@@ -1027,8 +1003,8 @@ echo "@@OK \$W"
                     Navigator.pop(ctx);
                     _startRc(tmuxName: s.tmuxName, path: _loadedPath, resumeId: s.id, provider: s.provider);
                   },
-                )
-              else if (proc != null) ...[
+                ),
+              if (proc != null) ...[
                 ListTile(
                   leading: const Icon(Icons.qr_code_2),
                   title: const Text('Show status / session URL'),
@@ -1485,7 +1461,7 @@ echo "@@OK \$W"
               tooltip: 'Open chat',
               onPressed: () => context
                   .read<AppState>()
-                  .openChat(l.id, '${l.provider} ${l.shortId}', provider: l.provider),
+                  .openChat(l.id, '${l.provider} ${l.shortId}', provider: l.provider, path: _loadedPath),
             ),
             if (canRc)
               IconButton(

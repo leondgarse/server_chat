@@ -9,6 +9,15 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../services/ssh_service.dart';
 import '../services/foreground_keepalive.dart';
 
+typedef ChatRequest = ({
+  int serial,
+  String sessionId,
+  String title,
+  String provider,
+  String path,
+  bool resume,
+});
+
 class AppState extends ChangeNotifier with WidgetsBindingObserver {
   final SSHService sshService = SSHService();
 
@@ -84,15 +93,20 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Session another tab asked the Chat tab to open; `serial` tells repeated
   /// requests for the same session apart.
-  ({int serial, String sessionId, String title, String provider})? _chatRequest;
-  ({int serial, String sessionId, String title, String provider})? get chatRequest => _chatRequest;
+  ChatRequest? _chatRequest;
+  ChatRequest? get chatRequest => _chatRequest;
 
-  void openChat(String sessionId, String title, {String provider = 'claude'}) {
+  /// [path] is the folder the session belongs to. [resume] also starts it when
+  /// it isn't running.
+  void openChat(String sessionId, String title,
+      {String provider = 'claude', String path = '', bool resume = false}) {
     _chatRequest = (
       serial: (_chatRequest?.serial ?? 0) + 1,
       sessionId: sessionId,
       title: title,
       provider: provider,
+      path: path,
+      resume: resume,
     );
     setHomeTab(chatTabIndex);
   }

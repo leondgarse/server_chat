@@ -245,6 +245,18 @@ codex_sessions list
     return const LineSplitter().convert(out).map(parseAgent).whereType<LiveAgent>().toList();
   }
 
+  /// Folder a Claude session was started in, which `--resume` needs. Null when
+  /// unknown or gone.
+  Future<String?> claudeFolder(String sessionId) async {
+    final out = await run('''(
+F=\$(ls "\$HOME"/.claude/projects/*/${_sq(sessionId)}.jsonl 2>/dev/null | head -n1)
+[ -n "\$F" ] || exit 0
+D=\$(grep -m1 -oE '"cwd":"[^"]*"' "\$F" | head -n1 | cut -d'"' -f4)
+[ -d "\$D" ] && printf '%s' "\$D"
+)''');
+    return out.isEmpty ? null : out;
+  }
+
   static LiveAgent? parseAgent(String line) {
     if (!line.startsWith('@@R\t')) return null;
     final f = line.split('\t');

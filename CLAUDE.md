@@ -23,6 +23,7 @@ server_chat/              # Flutter app root (main codebase)
 │   ├── services/
 │   │   ├── ssh_service.dart         # dartssh2 wrapper: exec, shell, SFTP, keepalive, port-forward, persistent shell
 │   │   ├── agent_chat_service.dart  # Shell scripts behind Chat: list / poll / send / stop
+│   │   ├── agent_launcher.dart      # Starts / resumes agents in tmux (Agent + Chat)
 │   │   └── foreground_keepalive.dart # flutter_foreground_task wrapper for background SSH
 │   ├── utils/
 │   │   └── theme.dart               # Light/dark TermiConnect theme (Space Grotesk, #0d33f2)
@@ -100,7 +101,8 @@ The Files and Agent tabs share `AppState.currentPath`:
 - **agy** (needs python3 on the server): transcript = `brain/<cid>/.system_generated/logs/transcript_full.jsonl` (`transcript.jsonl` has cut-off fields); results carry no call id and follow their calls in order. pid ↔ conversation = open `presence/<cid>.lock` (`/proc/*/fd`, else `lsof -c agy`)
 - **agy status**: `conversation_summaries.db` `status`, but starting another agy blanks that column for all rows until their next turn → fall back to the last row of `steps` in `conversations/<cid>.db`. Permission prompt or question = a `steps` row with `status = 9`; that DB is closed while waiting, so without a `-wal` file it is opened with `immutable=1`. Undocumented (seen in agy 1.6.1), so `send()` also requires the input box on screen (`box()`: a `>` line between two full-width rules with ≤3 lines below; permission prompts replace it, pickers open a panel below it). A second Escape opens agy's rewind picker, so `stop()` sends one
 - Scripts must work on Linux and macOS (`/proc` or `ps -o lstart=` in UTC for `procStart`) and run in a subshell so `exit` is safe
-- Opened from Agent via `AppState.openChat(id, title)`; the tab index lives in `AppState.homeTab`
+- Opened from Agent via `AppState.openChat(id, title, {provider, path, resume})`; the tab index lives in `AppState.homeTab`
+- **Resume** (`_resume()`, banner button or `resume: true` from Agent): lists running agents first (never a second copy), then `startAgentWindow()` without `--remote-control` in window `chat-<id8>` (codex: `codex-<id>`). Claude's folder comes from the session file (`claudeFolder`), else the path passed by Agent. A resumed Claude that shows a startup dialog (folder trust) has no `~/.claude/sessions` entry yet, so after 15s the banner points to tmux; agy reports `idle` during its trust question, but `send()` refuses because `box()` fails
 
 ### Agent Tab (`claude_tab.dart`)
 - Lists history sessions from `~/.claude/projects/<enc>/*.jsonl` (where `<enc>` = path with every non-alphanumeric char → `-`) AND Antigravity CLI (`agy`) sessions from `~/.gemini/antigravity-cli/` (`conversation_summaries.db`, `history.jsonl`, and live `/proc/<pid>/cwd` via `presence/<cid>.lock`) matching the directory
@@ -110,6 +112,7 @@ The Files and Agent tabs share `AppState.currentPath`:
 - **Live detection**: Claude writes `~/.claude/sessions/<pid>.json` (`sessionId`, `cwd`, `procStart`, `status`, `tmux: "sess:@win.%pane"`). The script keeps entries whose `procStart` equals `/proc/<pid>/stat` starttime (guards pid reuse) and whose cwd matches `$P`/`$R`. agy live = presence lock pids. Pane = recorded `%N` if it exists in `tmux list-panes -a`, else the first ancestor pid that is a `#{pane_pid}`
 - Long-press / sheet on a card whose Claude is live in a tmux pane (not one of our RC windows) → `_sendRc`: `tmux send-keys -t %N -l /rc` + Enter (confirm first if `status == busy`), then peek that pane. Live outside tmux → can only start a second copy (warned). Live ones without a card appear under "Running here"
 - When any `agy` sessions exist in the directory, an `Antigravity (N)` section appears below the Claude sessions with an `AGY` badge on each card
+- Launching is shared with Chat in `lib/services/agent_launcher.dart` (`AgentCommands` builds the CLI line from the settings, `startAgentWindow` the tmux window; a window whose agent exited, i.e. sits at "press Enter to close", is replaced)
 - Start RC: a window named `<crc|arc>-<id8>` in the shared tmux session `agent-rc` (`_rcSession`; `new-session` if absent else `new-window -d -P -F '#{window_id}'`, automatic-rename/allow-rename off). Targets afterwards use the window id `@N`; stop = `C-c` ×2 + `kill-window`. Legacy standalone `crc-*`/`arc-*` sessions are still recognised (target = session, stop = `kill-session`). Pane command: `"bash -l -i -c 'export PATH=\$HOME/.local/bin:\$PATH; <cmd> <--resume|--conversation> <id> [--dangerously-skip-permissions] --remote-control; …; read _'"` via `executeCommandFast`. The trailing `read` keeps the pane open after exit so errors stay visible; "exited" is detected when the pane's foreground command is a bare shell
 - New session: window name `<crc|arc>-new-<base36 ms>` in `agent-rc`, supports choosing Claude (`--remote-control '<name>'`) or Antigravity (`agy --remote-control`)
 - Running RC windows are found via `tmux list-panes -a` (`agent-rc` windows with `crc-`/`arc-` names, or legacy sessions with those prefixes); ones not matching a listed history entry go in an "Active Remote Control" section
